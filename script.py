@@ -1811,6 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
             # Avance des index émis sur la grille TAI (bobimxl.index_report, grid_ms en ms signées, positif =
             # futur) : seul témoin d'une sortie écrite dans le futur, la cadence restant parfaite.
             metrics["index_ahead"] = bobimxl.index_report()
+            metrics.update(bobimxl.rt_state() if hasattr(bobimxl, "rt_state") else
+                           dict(rt_priority=0, rt_priority_error="orchestrator too old: no bobimxl.rt_promote"))
             self._send_json(metrics)
 
     def do_POST(self):
@@ -8552,6 +8554,13 @@ if _CPU_SPLIT:
             % (_CPUS[0], _CPUS[1:]), "info")
     except Exception as _e:                                                # noqa: BLE001
         log("multiview: séparation des cœurs impossible (%s)" % _e, "warning")
+# REAL-TIME PRIORITY (0.116.34): the composition loop, and it alone, in SCHED_FIFO at the number the
+# orchestrator gives for the role `resources.realtime: monitoring` (app/realtime.py). Taken HERE, after
+# every module-level thread is started (HTTP, bakers, samplers, watchdog, TSL), so none inherits it; the
+# kernel (OpenMP) team this thread starts later does, like the mixer's PGM. A refusal is published
+# (`rt_priority` 0 + reason on :8080) and changes nothing else; an older orchestrator says so.
+if hasattr(bobimxl, "rt_promote"):
+    bobimxl.rt_promote(bobimxl.rt_priority(CONFIG))
 
 while True:
     # Fermetures/GC mis en file par les autres threads : on les exécute ICI, avant toute

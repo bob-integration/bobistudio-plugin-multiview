@@ -1,7 +1,10 @@
 {
-  "version": "0.116.33",
-  "date": "2026-11-09",
+  "version": "0.116.34",
+  "date": "2026-11-23",
   "changes": {
+    "Composition en priorité temps réel (0.116.34)": [
+      "La boucle de composition du mur passe en priorité temps réel, au chiffre que l'orchestrateur donne au rôle « surveillance » (3) : sous les sorties et l'image programme, au-dessus de tout le reste. Les fils annexes (serveurs, préparation des habillages, échantillonneurs) restent en priorité normale. La fiche du conteneur affiche la priorité obtenue."
+    ],
     "Taille du paquet audio lue sur le réglage du cœur (0.116.33)": [
       "Les niveaux audio (vu-mètres, historique) lisaient `SAMPLE_RATE // 1000` échantillons : la taille du paquet audio est désormais le réglage du cœur `mxl_audio_grain_us` (Réglages → MXL), via `bobimxl.audio_grain`. Le bus n'a pas de grain, c'est un choix système. Repli à 1 ms sur un orchestrateur plus ancien ; aucun changement de comportement à 1 ms."
     ],
