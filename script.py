@@ -1497,6 +1497,13 @@ def _cpt_commit(final):
         _rate_total["grains"] += 1
 
 _rate_hist  = deque(maxlen=64)                 # (t_monotone, frames, missed) échantillonnés ~2×/s
+# DEADLINE WITNESS (P1, 2026-11-23): the common block read by the orchestrator. One cycle = one
+# composed frame (FRAME_INTERVAL, also when interlaced). Genlock/flow: the frame is due at the grid
+# slot AFTER the one it started on (time.time grid, like next_frame_time); input-locked or free run:
+# one period after its cycle starts. Slots skipped by the grid re-lock (frames_missed) and frames dropped on a render
+# error are missed too.
+_DW = (bobimxl.DeadlineWitness(FRAME_INTERVAL, clock=time.time_ns)
+       if hasattr(bobimxl, "DeadlineWitness") else None)
 
 def _rate_sample():
     """Échantillon de cadence (appelé par la boucle de compo, ~toutes les 25 trames)."""
@@ -1813,6 +1820,8 @@ class Handler(BaseHTTPRequestHandler):
             metrics["index_ahead"] = bobimxl.index_report()
             metrics.update(bobimxl.rt_state() if hasattr(bobimxl, "rt_state") else
                            dict(rt_priority=0, rt_priority_error="orchestrator too old: no bobimxl.rt_promote"))
+            if _DW is not None:
+                metrics["deadline"] = _DW.report()       # cf. DEADLINE WITNESS
             self._send_json(metrics)
 
     def do_POST(self):
@@ -8630,6 +8639,9 @@ while True:
             time.sleep(wait)
 
     ts_cycle_start = time.time_ns()   # début du compositing (après l'attente de grille) → own_latency
+    # cf. DEADLINE WITNESS: due one slot after the targeted grid slot, else one period after the start
+    _dw_due = (int((next_frame_time + FRAME_INTERVAL) * 1e9) if GENLOCK and not INPUT_LOCKED
+               else ts_cycle_start + int(FRAME_INTERVAL * 1e9))
     # Chien de garde : cette trame commence ICI. Le ring d'échantillons est NEUF à chaque trame —
     # on profile tout le cycle et on décidera à la fin s'il valait la peine d'être retenu.
     _watch["buf"] = []; _watch["t0"] = ts_cycle_start; _watch["fi"] += 1
@@ -9180,6 +9192,8 @@ while True:
         _t_output.push((ts_out - _t_after_overlays) / 1e6)
         _bake_ctr["frames"] += 1
         _rate_total["frames"] += 1     # compteur MONOTONE des trames RÉELLEMENT composées+émises
+        if _DW is not None:
+            _DW.done(_dw_due, ts_out)
         if _frame_neuve:
             _rate_total["neuves"] += 1
         _frame_neuve = False
@@ -9191,6 +9205,8 @@ while True:
         if _nowe - _last_frame_err > 5.0:
             log(f"multiview: erreur de rendu ignorée (frame {{out_frame_index}}) : {{_e}}", "warning")
             _last_frame_err = _nowe
+        if _DW is not None:
+            _DW.skipped(1)             # this frame was never written (cf. DEADLINE WITNESS)
     # Latence par PiP : TRANSIT (arrivée) déjà calculé à la lecture (ts_read − ts_in producteur).
     for path, transit_ms in ts_in_per_input.items():
         key = path[len("/dev/shm/"):] if path.startswith("/dev/shm/") else path
@@ -9276,6 +9292,8 @@ while True:
                 _miss = int(round((_nft - next_frame_time) / FRAME_INTERVAL))
                 if _miss > 0:
                     _rate_total["missed"] += _miss
+                    if _DW is not None:
+                        _DW.skipped(_miss)
                 next_frame_time = _nft
     else:
         next_frame_time = start_time + (out_frame_index * FRAME_INTERVAL)

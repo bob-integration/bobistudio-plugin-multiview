@@ -22,7 +22,7 @@
     "cpu_weight": "normal",
     "realtime": "monitoring"
   },
-  "version": "0.116.34",
+  "version": "0.116.35",
   "settings_panel": false,
   "adapts_input": true,
   "description": "Multiview : N entrées vidéo disposées librement (position/taille/label/tally) → 1 sortie composite. Layout via le composer ; sources câblées à chaud.",
