@@ -8564,9 +8564,10 @@ if _CPU_SPLIT:
     except Exception as _e:                                                # noqa: BLE001
         log("multiview: séparation des cœurs impossible (%s)" % _e, "warning")
 # STARTUP SPLASH (0.116.36, 2026-11-24, asked by Cyril): while the inputs open — 1.41 s measured on
-# a shard of wall 1248, up to `max_s` for a source that is absent — the output shows the splash set
-# in Settings → Branding, instead of a black frame filled tile by tile. Composition starts once
-# every wired input has a grain (or after `max_s`), so the first composed frame is a clean one.
+# a shard of wall 1248 — the output shows the splash set in Settings → Branding, instead of a black
+# frame filled tile by tile. Composition starts once every wired input is live or absent (0.116.37:
+# an absent input costs one frame, not the 5 s measured on 1248 with 4 dead DeckLink sources). The
+# first composed frame is a clean one.
 # Run BEFORE the real-time promotion below: its writer thread must not inherit SCHED_FIFO.
 # The orchestrator never sends it to a fabric shard: inside a wall on air, its zone would show the
 # splash, where a frozen image is less visible. Published on :8080 (`splash`), problems included.
@@ -8621,38 +8622,53 @@ def _splash_phase():
 
     th = threading.Thread(target=_write_loop, daemon=True, name="splash")
     th.start()
-    try:
-        max_s = min(30.0, max(0.5, float(_SPLASH_CFG.get("max_s") or 5)))
-    except (TypeError, ValueError):
-        max_s = 5.0
-    wired = ready = 0
+    max_s = 5.0    # safety cap only: an input whose opening itself hangs
+    # An input is LIVE when its producer wrote within two periods. One that is not live one period
+    # after its first try is ABSENT (no flow, dead producer): it holds the splash one frame at most
+    # (Cyril 2026-11-25: « une source manquante ne doit pas faire perdre plus d'une image »).
+    _first_try = {{}}
+    _live_ns = int(2 * FRAME_INTERVAL * 1e9)
+
+    def _live(src):
+        rd = src["reader"]
+        if rd.head_index() == bobimxl.MXL_UNDEFINED_INDEX:
+            return False
+        lw = rd.last_write_time()
+        return not lw or bobimxl.now_tai() - lw < _live_ns
+    wired = ready = absent = 0
     while True:
         with state_lock:
             _fc0 = list(FLUX_CONFIG)
-        wired = ready = 0
+        wired = ready = absent = 0
         for i, cfg in enumerate(_fc0):
             if cfg.get("hidden") or not cfg.get("path"):
                 continue
             if _tpl_comps(cfg) is not None and _tpl_video_comp(cfg) is None:
                 continue
             wired += 1
+            _first_try.setdefault(i, time.monotonic())
             try:
                 g = _video_rect(cfg)
                 _ep, _ew, _eh, _einfo = _select_input(i, cfg, g["vw"], g["vh"])
                 src = ensure_input(i, _ep, _ew, _eh)
-                if src is not None and src["reader"].head_index() != bobimxl.MXL_UNDEFINED_INDEX:
+                if src is not None and _live(src):
                     ready += 1
+                    continue
             except Exception:                                              # noqa: BLE001
                 pass
-        if ready >= wired or time.monotonic() - t0 > max_s:
+            if time.monotonic() - _first_try[i] > FRAME_INTERVAL:
+                absent += 1
+        if ready + absent >= wired or time.monotonic() - t0 > max_s:
             break
         time.sleep(0.05)
     stop.set()
     th.join(timeout=1.0)
     metrics["splash"] = {{"shown": True, "shown_ms": int((time.monotonic() - t0) * 1000),
-                         "inputs": wired, "inputs_ready": ready, "problems": problems}}
-    log("multiview: splash %d ms, %d/%d inputs ready%s"
-        % (metrics["splash"]["shown_ms"], ready, wired, (" — " + "; ".join(problems)) if problems else ""),
+                         "inputs": wired, "inputs_ready": ready, "inputs_absent": absent,
+                         "problems": problems}}
+    log("multiview: splash %d ms, %d/%d inputs ready, %d absent%s"
+        % (metrics["splash"]["shown_ms"], ready, wired, absent,
+           (" — " + "; ".join(problems)) if problems else ""),
         "info" if not problems else "warning")
 
 

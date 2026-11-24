@@ -1,7 +1,10 @@
 {
-  "version": "0.116.36",
-  "date": "2026-11-24",
+  "version": "0.116.37",
+  "date": "2026-11-25",
   "changes": {
+    "Source absente au démarrage (0.116.37)": [
+      "Une entrée sans flux ou dont le producteur ne publie plus ne retient l'écran de démarrage qu'une image, au lieu de 5 secondes. L'attente maximale disparaît des réglages."
+    ],
     "Écran de démarrage (0.116.36)": [
       "Pendant que le mur ouvre ses entrées, sa sortie montre l'écran de démarrage réglé dans Réglages → Personnalisation, au lieu d'une image noire qui se remplit tuile par tuile. La composition commence quand chaque entrée câblée a livré une image, ou au bout de la durée maximale : la première image composée est propre. Les éclats du tissu n'en affichent jamais. Le temps passé sur l'écran n'est pas compté comme des échéances manquées."
     ],
