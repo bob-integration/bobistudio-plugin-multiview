@@ -1,7 +1,10 @@
 {
-  "version": "0.116.35",
-  "date": "2026-11-23",
+  "version": "0.116.36",
+  "date": "2026-11-24",
   "changes": {
+    "Écran de démarrage (0.116.36)": [
+      "Pendant que le mur ouvre ses entrées, sa sortie montre l'écran de démarrage réglé dans Réglages → Personnalisation, au lieu d'une image noire qui se remplit tuile par tuile. La composition commence quand chaque entrée câblée a livré une image, ou au bout de la durée maximale : la première image composée est propre. Les éclats du tissu n'en affichent jamais. Le temps passé sur l'écran n'est pas compté comme des échéances manquées."
+    ],
     "Témoin d'échéance (0.116.35)": [
       "La boucle de composition publie le bloc commun `deadline` sur :8080 : en genlock, une trame composée est due au créneau de grille qui suit celui qu'elle vise ; en cadence entrée, une période après le début de son tour. Un créneau sauté par le recalage (`frames_missed`) ou une trame perdue sur erreur de rendu compte aussi. L'orchestrateur le relève : un mur Dédié n'est garanti que s'il n'a manqué aucune échéance en 24 h."
     ],

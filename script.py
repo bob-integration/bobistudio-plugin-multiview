@@ -8563,6 +8563,105 @@ if _CPU_SPLIT:
             % (_CPUS[0], _CPUS[1:]), "info")
     except Exception as _e:                                                # noqa: BLE001
         log("multiview: séparation des cœurs impossible (%s)" % _e, "warning")
+# STARTUP SPLASH (0.116.36, 2026-11-24, asked by Cyril): while the inputs open — 1.41 s measured on
+# a shard of wall 1248, up to `max_s` for a source that is absent — the output shows the splash set
+# in Settings → Branding, instead of a black frame filled tile by tile. Composition starts once
+# every wired input has a grain (or after `max_s`), so the first composed frame is a clean one.
+# Run BEFORE the real-time promotion below: its writer thread must not inherit SCHED_FIFO.
+# The orchestrator never sends it to a fabric shard: inside a wall on air, its zone would show the
+# splash, where a frozen image is less visible. Published on :8080 (`splash`), problems included.
+_SPLASH_CFG = CONFIG.get("splash") if isinstance(CONFIG.get("splash"), dict) else {{}}
+
+
+def _splash_phase():
+    t0 = time.monotonic()
+    if not _SPLASH_CFG.get("enabled"):
+        return
+    if not hasattr(bobimxl, "render_splash"):
+        metrics["splash"] = {{"shown": False, "problems": ["bobimxl without render_splash"]}}
+        return
+    try:
+        img, problems = bobimxl.render_splash(_SPLASH_CFG, OUTPUT_W, OUTPUT_H)
+        if img is None:
+            metrics["splash"] = {{"shown": False, "problems": problems}}
+            return
+        y, u, v = rgba_to_yuv(img)[:3]
+        if INTERLACED:   # same field split as the composed output (lines p::2 of the three planes)
+            frames = [np.concatenate([y[p::2].ravel(), u[p::2].ravel(), v[p::2].ravel()]).view(np.uint8)
+                      for p in (0, 1)]
+        else:
+            frames = [np.concatenate([y.ravel(), u.ravel(), v.ravel()]).view(np.uint8)]
+    except Exception as e:                                                 # noqa: BLE001
+        metrics["splash"] = {{"shown": False, "problems": ["render: %r" % (e,)]}}
+        log("multiview: splash not rendered (%r)" % (e,), "warning")
+        return
+    stop = threading.Event()
+
+    def _write_loop():
+        nxt = time.time()
+        while not stop.is_set():
+            try:
+                if INTERLACED:
+                    fb = out_writer.next_index()
+                    for p in (0, 1):
+                        _gx, gi, vw = out_writer.open_grain(index=fb * 2 + p)
+                        vw[:OUT_FIELD_SIZE] = frames[p]
+                        out_writer.commit(gi)
+                        _cpt_commit(True)
+                else:
+                    _gx, gi, vw = out_writer.open_grain()
+                    vw[:OUT_FRAME_SIZE] = frames[0]
+                    out_writer.commit(gi)
+                    _cpt_commit(True)
+            except Exception as e:                                         # noqa: BLE001
+                problems.append("write: %r" % (e,))
+                return
+            nxt += FRAME_INTERVAL
+            stop.wait(max(0.0, nxt - time.time()))
+
+    th = threading.Thread(target=_write_loop, daemon=True, name="splash")
+    th.start()
+    try:
+        max_s = min(30.0, max(0.5, float(_SPLASH_CFG.get("max_s") or 5)))
+    except (TypeError, ValueError):
+        max_s = 5.0
+    wired = ready = 0
+    while True:
+        with state_lock:
+            _fc0 = list(FLUX_CONFIG)
+        wired = ready = 0
+        for i, cfg in enumerate(_fc0):
+            if cfg.get("hidden") or not cfg.get("path"):
+                continue
+            if _tpl_comps(cfg) is not None and _tpl_video_comp(cfg) is None:
+                continue
+            wired += 1
+            try:
+                g = _video_rect(cfg)
+                _ep, _ew, _eh, _einfo = _select_input(i, cfg, g["vw"], g["vh"])
+                src = ensure_input(i, _ep, _ew, _eh)
+                if src is not None and src["reader"].head_index() != bobimxl.MXL_UNDEFINED_INDEX:
+                    ready += 1
+            except Exception:                                              # noqa: BLE001
+                pass
+        if ready >= wired or time.monotonic() - t0 > max_s:
+            break
+        time.sleep(0.05)
+    stop.set()
+    th.join(timeout=1.0)
+    metrics["splash"] = {{"shown": True, "shown_ms": int((time.monotonic() - t0) * 1000),
+                         "inputs": wired, "inputs_ready": ready, "problems": problems}}
+    log("multiview: splash %d ms, %d/%d inputs ready%s"
+        % (metrics["splash"]["shown_ms"], ready, wired, (" — " + "; ".join(problems)) if problems else ""),
+        "info" if not problems else "warning")
+
+
+_splash_phase()
+# The grid starts AFTER the splash: its time is a startup, not slots skipped by the composition.
+start_time = time.time()
+next_frame_time = _grid_next(start_time, FRAME_INTERVAL) if GENLOCK else start_time
+_last_emit_m = time.monotonic()
+
 # REAL-TIME PRIORITY (0.116.34): the composition loop, and it alone, in SCHED_FIFO at the number the
 # orchestrator gives for the role `resources.realtime: monitoring` (app/realtime.py). Taken HERE, after
 # every module-level thread is started (HTTP, bakers, samplers, watchdog, TSL), so none inherits it; the
@@ -8570,6 +8669,7 @@ if _CPU_SPLIT:
 # (`rt_priority` 0 + reason on :8080) and changes nothing else; an older orchestrator says so.
 if hasattr(bobimxl, "rt_promote"):
     bobimxl.rt_promote(bobimxl.rt_priority(CONFIG))
+
 
 while True:
     # Fermetures/GC mis en file par les autres threads : on les exécute ICI, avant toute
