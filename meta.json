@@ -1,7 +1,10 @@
 {
-  "version": "0.116.37",
-  "date": "2026-11-25",
+  "version": "0.116.38",
+  "date": "2026-11-28",
   "changes": {
+    "Câblage depuis la page Câbles (0.116.38)": [
+      "Une source câblée dans une fenêtre depuis la page Câbles s'affiche et y reste, avec son nom. Auparavant la tuile montrait une image puis passait au noir, sans libellé, jusqu'au redéploiement du mur."
+    ],
     "Source absente au démarrage (0.116.37)": [
       "Une entrée sans flux ou dont le producteur ne publie plus ne retient l'écran de démarrage qu'une image, au lieu de 5 secondes. L'attente maximale disparaît des réglages."
     ],

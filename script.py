@@ -7379,9 +7379,15 @@ def _proxy_scan_loop():
             with state_lock:
                 fc = list(FLUX_CONFIG)
             for cfg in fc:
+                src = cfg.get("path")
                 px = _scan_proxies_for(cfg)
-                if px is not None:
-                    cfg["proxies"] = px
+                if px is None:
+                    continue
+                # A hot-wire (/input) may have changed the source during the scan: never write
+                # the previous source's proxies back onto the new one.
+                with state_lock:
+                    if cfg.get("path") == src:
+                        cfg["proxies"] = px
         except Exception:
             pass
 
@@ -7524,9 +7530,29 @@ class MvControlHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
         else:
+            # VIDEO hot-wire (Cables page). The window DEFINITION must follow the reader, not just
+            # `mv_state["inputs"]`: the rest of the script reads `FLUX_CONFIG[idx]["path"]` (classic
+            # PiP template, audio derivation, proxy scan, labels, macros). Updating only the reader
+            # left a freshly wired window with `path == ""`; once its audio follower arrived,
+            # `_classic_comps` built an AUDIO-ONLY cell with no video component: one frame, then
+            # black, until a redeploy (tester report 2026-11-27, multiview-3 on dl-360-1). The
+            # Composition page never hit it: /reconfigure pushes the whole flux_config.
             with state_lock:
                 if 0 <= idx < len(mv_state["inputs"]):
                     mv_state["inputs"][idx] = path; ok = True
+                    if idx < len(FLUX_CONFIG) and FLUX_CONFIG[idx].get("path", "") != path:
+                        FLUX_CONFIG[idx]["path"] = path
+                        # Proxies belong to the PREVIOUS source (`_proxy_scan_loop` refills them).
+                        FLUX_CONFIG[idx].pop("proxies", None)
+                        geom_dirty.set()
+                        tally_dirty.set()
+                    # Name computed by the orchestrator (label_source); absent from older cores.
+                    _nm = b.get("name")
+                    if (isinstance(_nm, str) and idx < len(FLUX_CONFIG)
+                            and FLUX_CONFIG[idx].get("name", "") != _nm):
+                        FLUX_CONFIG[idx]["name"] = _nm
+                        geom_dirty.set()
+                        tally_dirty.set()
         self.send_response(200 if ok else 400)
         self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(json.dumps({{"ok": ok}}).encode())
