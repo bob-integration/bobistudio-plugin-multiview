@@ -1,7 +1,10 @@
 {
-  "version": "0.116.38",
-  "date": "2026-11-28",
+  "version": "0.116.39",
+  "date": "2026-11-30",
   "changes": {
+    "Sortie entrelacée plus légère (0.116.39)": [
+      "Chaque champ est écrit directement dans la sortie, sans copie intermédiaire : l'étage de sortie d'un mur 1080i passe de 1,6 à 0,85 ms par image (mesuré sur dl-360-1). L'image est identique."
+    ],
     "Câblage depuis la page Câbles (0.116.38)": [
       "Une source câblée dans une fenêtre depuis la page Câbles s'affiche et y reste, avec son nom. Auparavant la tuile montrait une image puis passait au noir, sans libellé, jusqu'au redéploiement du mur."
     ],

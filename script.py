@@ -1721,6 +1721,7 @@ def _refresh_lat_metrics():
     metrics["place_miss"] = _place_miss["n"]   # replis du gather fusionné — doit rester à 0
     metrics["blend3_miss"] = dict(_blend3_miss)   # replis du blend 3-plans fusionné — doit rester à 0
     metrics["out_direct_miss"] = dict(_out_direct_miss)   # replis de l'écriture directe — doit rester à 0
+    metrics["out_field_miss"] = dict(_out_field_miss)     # same, interlaced output (per field) — must stay at 0
     # Combien de LANCEMENTS le groupement inter-tuiles pourrait au mieux atteindre (cf.
     # _couches_bboxes). À comparer à `ov_tiles.total` : le rapport dit ce que le groupement rend.
     metrics["blend_couches"] = {{"moy": _couches_tuiles.avg(), "max": _couches_tuiles.mx()}}
@@ -2706,6 +2707,41 @@ def _out_dans_grain(plans, vue):
         _out_direct_miss["why"] = "%s: %s" % (type(_e).__name__, _e)
     # Repli : chemin d'origine, inchangé.
     vue[:OUT_FRAME_SIZE] = _out_host_plans(plans).view(np.uint8)
+
+
+_out_field_miss = {{"n": 0, "why": None, "calls": 0}}
+
+
+def _out_field_into_grain(plans, parity, vue):
+    """INTERLACED output: writes field `parity` (lines parity::2 of the three planes) STRAIGHT into
+    the grain byte view, one strided copy per plane.
+
+    The previous path built the field with `concatenate` (a new array per field, i.e. one
+    allocation and one pass) and then copied it into the grain (a second pass): two passes and two
+    allocations per frame, the progressive output having lost them long ago (`_out_dans_grain`).
+    Same layout, byte for byte: Y then U then V, each plane's field rows packed contiguously.
+
+    CPU only. On GPU the field is still downloaded through `_out_host`, unchanged (not measured
+    there). Any failed precondition falls back to that path and is COUNTED (`out_field_miss` on
+    :8080): an error here would corrupt the picture, not shift a tile."""
+    _out_field_miss["calls"] += 1
+    if not GPU:
+        try:
+            _dst = vue[:OUT_FIELD_SIZE].view(_NP_DT)
+            _off = 0
+            for _p in plans:
+                _f = _p[parity::2]
+                _k = _f.size
+                _dst[_off:_off + _k].reshape(_f.shape)[...] = _f
+                _off += _k
+            if _off != _dst.size:
+                raise ValueError("grain field %d != planes %d" % (_dst.size, _off))
+            return
+        except Exception as _e:                                        # noqa: BLE001
+            _out_field_miss["n"] += 1
+            _out_field_miss["why"] = "%s: %s" % (type(_e).__name__, _e)
+    _fld = xp.concatenate([_p[parity::2].ravel() for _p in plans])
+    vue[:OUT_FIELD_SIZE] = _out_host(_fld).view(np.uint8)
 # GPU SLICE : staging épinglé PAR LOT (entrées) + buffers épinglés de SORTIE (D2H) — bande seule
 # (hy/hu/hv, squelette k=1) ou lots ×2 double-buffer + stream D2H dédié (hb/stream, micro-batch).
 # Persistants (l'allocation pinned est coûteuse) ; capacité entrée en croissance ×2 comme _pin.
@@ -9302,11 +9338,8 @@ while True:
                 # dans le flowDef et n'inverse pas cette correspondance (il dit lequel part d'abord).
                 _fbase = out_writer.next_index()
                 for _p in (0, 1):
-                    _fld = xp.concatenate([canvas_y[_p::2].ravel(),
-                                           canvas_u[_p::2].ravel(),
-                                           canvas_v[_p::2].ravel()])
                     _gidx, _gi_o, _vw_o = out_writer.open_grain(index=_fbase * 2 + _p)
-                    _vw_o[:OUT_FIELD_SIZE] = _out_host(_fld).view(np.uint8)
+                    _out_field_into_grain((canvas_y, canvas_u, canvas_v), _p, _vw_o)
                     out_writer.commit(_gi_o)
                     _cpt_commit(True)   # champ entrelacé : 1 grain par champ
             else:
