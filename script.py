@@ -2601,10 +2601,18 @@ def _mvk_place_plane(dstv, plane, th, tw):
     surcoût soit lisible au lieu d'être subi en silence."""
     if not _MVK or th <= 0 or tw <= 0:
         return False
+    fh, fw = plane.shape
     if _BOX:
+        # Integer ratio: area filter in C, straight into the canvas view (ABI 9, bit-exact with
+        # `_box_reduce`). 1:1 is a plain copy, left to numpy. A non-integer ratio, or an image
+        # whose .so predates ABI 9, stays on resize_plane and is counted.
+        if fh % th == 0 and fw % tw == 0:
+            if fh == th and fw == tw:
+                return False
+            if getattr(bobimxl, "mvk_box_into", lambda *a: False)(dstv, plane, fh // th, fw // tw):
+                return True
         _mvk_miss["place"] += 1
         return False
-    fh, fw = plane.shape
     if fh % th == 0 and fw % tw == 0:
         ri = (np.arange(th) * (fh // th)).astype(np.int32)
         return bobimxl.mvk_place_into(dstv, plane, ri, col0=0, col_step=fw // tw)
