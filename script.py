@@ -2038,15 +2038,24 @@ def _weave_fields(vt, vb, in_w, in_h):
     _yb  = in_w * in_h * _BPS
     _uvb = (in_w // _CW) * (in_h // _CH) * _BPS
     ch, cw = in_h // _CH, in_w // _CW
+    # ONE copy per plane, straight from the grain view into the woven frame (2026-12-01). It used
+    # to go through `bytes(...)` first: a second full copy of both fields, ~half of a 1080i shard's
+    # read time (stack sampler, dl-360-1). The strided write below IS the snapshot of the grain, so
+    # nothing is lost against a producer overwriting the ring.
+    _n_y, _n_c = in_w * in_h, cw * ch
+
+    def _pl(buf, off, n, h, w):
+        return np.frombuffer(buf, dtype=_NP_DT, count=n, offset=off).reshape(h, w)
+
     y = np.empty((in_h * 2, in_w), dtype=_NP_DT)
-    y[0::2] = np.frombuffer(bytes(vt[:_yb]), dtype=_NP_DT).reshape(in_h, in_w)
-    y[1::2] = np.frombuffer(bytes(vb[:_yb]), dtype=_NP_DT).reshape(in_h, in_w)
+    y[0::2] = _pl(vt, 0, _n_y, in_h, in_w)
+    y[1::2] = _pl(vb, 0, _n_y, in_h, in_w)
     u = np.empty((ch * 2, cw), dtype=_NP_DT)
     v = np.empty((ch * 2, cw), dtype=_NP_DT)
-    u[0::2] = np.frombuffer(bytes(vt[_yb:_yb + _uvb]), dtype=_NP_DT).reshape(ch, cw)
-    u[1::2] = np.frombuffer(bytes(vb[_yb:_yb + _uvb]), dtype=_NP_DT).reshape(ch, cw)
-    v[0::2] = np.frombuffer(bytes(vt[_yb + _uvb:_yb + 2 * _uvb]), dtype=_NP_DT).reshape(ch, cw)
-    v[1::2] = np.frombuffer(bytes(vb[_yb + _uvb:_yb + 2 * _uvb]), dtype=_NP_DT).reshape(ch, cw)
+    u[0::2] = _pl(vt, _yb, _n_c, ch, cw)
+    u[1::2] = _pl(vb, _yb, _n_c, ch, cw)
+    v[0::2] = _pl(vt, _yb + _uvb, _n_c, ch, cw)
+    v[1::2] = _pl(vb, _yb + _uvb, _n_c, ch, cw)
     return y, u, v
 
 def _box_acc_dtype(n):
@@ -2191,7 +2200,7 @@ def blend_pre(dst, inv_a, src_a):
 # mvk = 1 passe mémoire directe dans la vue (plus d'intermédiaire ni de ré-assignation) ; repli
 # = strictement l'assignation d'origine `vue[...] = blend(...)` (mêmes octets). Ne PAS utiliser
 # sur un dst partagé/caché (mvk mute dst) — uniquement les vues canvas de la trame courante.
-_mvk_miss = {{"blend": 0, "blend_pre": 0, "place": 0, "calls": 0}}   # diagnostic : replis numpy
+_mvk_miss = {{"blend": 0, "blend_pre": 0, "place": 0, "calls": 0, "fields": 0}}   # diagnostic : replis numpy
 _mvk_why = {{}}   # diagnostic : signature (shape/dtype) des replis
 _hist_bake = {{"last": 0.0, "max": 0.0}}   # coût UNITAIRE du re-bake d'une frise (pic, cf. render_history_tiles)
 
@@ -2620,6 +2629,58 @@ def _mvk_place_plane(dstv, plane, th, tw):
     ci = (np.arange(tw) * fw / tw).astype(np.int32)
     return bobimxl.mvk_place_into(dstv, plane, ri, col_idx=ci)
 
+class _Fields:
+    """The two field grains of an interlaced input, NOT woven (2026-12-01). The read loop hands
+    this to `_place_batch` instead of a woven frame when the tile can be reduced straight from the
+    fields (`_place_fields`); otherwise it is woven there, as before, and counted."""
+    __slots__ = ("vt", "vb", "in_w", "in_h")
+
+    def __init__(self, vt, vb, in_w, in_h):
+        self.vt, self.vb, self.in_w, self.in_h = vt, vb, in_w, in_h
+
+    def planes(self, buf):
+        _yb = self.in_w * self.in_h * _BPS
+        _uvb = (self.in_w // _CW) * (self.in_h // _CH) * _BPS
+        ch, cw = self.in_h // _CH, self.in_w // _CW
+        return (np.frombuffer(buf, dtype=_NP_DT, count=self.in_w * self.in_h).reshape(self.in_h, self.in_w),
+                np.frombuffer(buf, dtype=_NP_DT, count=cw * ch, offset=_yb).reshape(ch, cw),
+                np.frombuffer(buf, dtype=_NP_DT, count=cw * ch, offset=_yb + _uvb).reshape(ch, cw))
+
+    def weave(self):
+        return _weave_fields(self.vt, self.vb, self.in_w, self.in_h)
+
+
+# Reduce straight from the fields: CPU, box filter, a .so with ABI 10. Decided once.
+_FIELDS_DIRECT = bool(_MVK and _BOX and getattr(bobimxl, "_MVK_HAS_BOX_FIELDS", False)
+                      and hasattr(bobimxl, "mvk_box_fields_into"))
+
+
+def _place_fields(cy, cu, cv, f, vy, vh, vx, vw):
+    """Box-reduce the WOVEN frame of `f` into the tile, reading the two field grains directly
+    (mvk_box_fields, ABI 10): the full frame is never woven. Bit-exact with weave + mvk_box, and
+    with weave + copy at 1:1. Integer ratio on every plane, or False (the caller weaves; nothing
+    to undo: a plane that failed is rewritten with the others)."""
+    if not _FIELDS_DIRECT:
+        return False
+    tops, bots = f.planes(f.vt), f.planes(f.vb)
+    dsts = (cy[vy:vy+vh, vx:vx+vw],
+            cu[vy//_CH:vy//_CH+vh//_CH, vx//_CW:vx//_CW+vw//_CW],
+            cv[vy//_CH:vy//_CH+vh//_CH, vx//_CW:vx//_CW+vw//_CW])
+    for d, t, b in zip(dsts, tops, bots):
+        th, tw = d.shape
+        fh, fw = 2 * t.shape[0], t.shape[1]
+        if fh == th and fw == tw:
+            # 1:1 (a sharded wall's assembler copying its shards): the two fields go straight
+            # into alternate rows of the canvas, the full frame is never woven then copied.
+            d[0::2] = t
+            d[1::2] = b
+            continue
+        if th <= 0 or tw <= 0 or fh % th or fw % tw:
+            return False
+        if not bobimxl.mvk_box_fields_into(d, t, b, fh // th, fw // tw):
+            return False
+    return True
+
 # ─── Placement groupé des tuiles vidéo (CPU direct / GPU upload épinglé groupé) ───────────────
 _pin = {{"host": None, "dev": None, "cap": 0}}   # buffers persistants GPU (staging épinglé entrées + device)
 _outpin = {{"buf": None}}                        # buffer hôte ÉPINGLÉ persistant pour le download sortie (GPU)
@@ -2863,6 +2924,11 @@ def _place_batch(cy, cu, cv, batch):
         return
     if not GPU:
         for (sy, su, sv, vy, vh, vx, vw) in batch:
+            if isinstance(sy, _Fields):
+                if _place_fields(cy, cu, cv, sy, vy, vh, vx, vw):
+                    continue
+                _mvk_miss["fields"] += 1          # woven after all: counted
+                sy, su, sv = sy.weave()
             # Chemin fusionné mvk (3 plans) ; l'échec d'UN plan (forme/contiguïté inattendue)
             # rebascule la tuile ENTIÈRE sur le repli numpy (ré-écrit les 3 plans : sûr).
             if _mvk_place_plane(cy[vy:vy+vh, vx:vx+vw], sy, vh, vw) \
@@ -2875,6 +2941,8 @@ def _place_batch(cy, cu, cv, batch):
             cu[vy//_CH:vy//_CH+vh//_CH, vx//_CW:vx//_CW+vw//_CW] = resize_plane(su, vh//_CH, vw//_CW)
             cv[vy//_CH:vy//_CH+vh//_CH, vx//_CW:vx//_CW+vw//_CW] = resize_plane(sv, vh//_CH, vw//_CW)
         return
+    # _Fields is only handed over on CPU (_FIELDS_DIRECT); weave defensively here.
+    batch = [(it[0].weave() + tuple(it[3:])) if isinstance(it[0], _Fields) else it for it in batch]
     total = 0
     for it in batch:
         total += it[0].size + it[1].size + it[2].size
@@ -9096,8 +9164,15 @@ while True:
                 # champ, qui part au placement. Tout l'aval (resize_plane, filtre box, géométrie
                 # `contain`) travaille dès lors sur la vraie hauteur d'image : le facteur de
                 # réduction vertical double, donc le box moyenne des lignes des DEUX champs.
-                src_y, src_u, src_v = _weave_fields(_wv[0], _wv[1], in_w, in_h)
                 _woven += 1
+                if _FIELDS_DIRECT:
+                    # Reduced straight from the two grains at placement (`_place_fields`), the
+                    # full frame never woven. Grains read a few ms later than with a woven copy:
+                    # the ring holds many fields, the slice path already places from grain views.
+                    _gpu_batch.append((_Fields(_wv[0], _wv[1], in_w, in_h), None, None,
+                                       vy, vh, video_x, video_w))
+                    continue
+                src_y, src_u, src_v = _weave_fields(_wv[0], _wv[1], in_w, in_h)
             else:
                 src_y = np.frombuffer(bytes(src_view[:_yb]),
                                       dtype=_NP_DT).reshape(in_h, in_w)
