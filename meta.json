@@ -1,7 +1,10 @@
 {
-  "version": "0.116.41",
-  "date": "2026-12-01",
+  "version": "0.116.42",
+  "date": "2026-12-02",
   "changes": {
+    "Tuiles à rapport non entier réduites en C (0.116.42)": [
+      "Une tuile dont la taille n'est pas une fraction entière de la source (par exemple 552×306 depuis du 1080) est réduite par le noyau C libbobi_mvk (ABI 11) au lieu de numpy, directement depuis les deux champs si la source est entrelacée. Résultat identique octet pour octet. Il faut l'image bobi-compute 0.88.0 ; sinon la tuile passe par numpy comme avant, comptée dans mvk_miss."
+    ],
     "Entrées entrelacées réduites sans retissage (0.116.41)": [
       "Une tuile alimentée par une source entrelacée est réduite directement depuis ses deux champs par le noyau C libbobi_mvk (ABI 10), sans recomposer d'abord l'image pleine. Résultat identique octet pour octet. Sur un shard 1080i, c'était l'essentiel du temps de lecture. Il faut l'image bobi-compute qui porte l'ABI 10 ; sinon, ou pour un rapport non entier, la tuile est retissée comme avant (comptée dans mvk_miss.fields).",
       "Le retissage, quand il a lieu, copie chaque champ une fois au lieu de deux."

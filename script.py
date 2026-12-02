@@ -2600,6 +2600,24 @@ def _tuiles_dev_evict():
         _ov_dev.pop(_k, None)
     _ov_dev_vus.clear()
 
+_box_idx_cache = {{}}
+
+
+def _box_idx_plan(fh, fw, th, tw):
+    """What `resize_plane` does under box at a non-integer ratio, as data: the integer box factor
+    (py, px) and the nearest indices into the REDUCED plane — the same formulas, so the C kernel
+    (mvk_box_idx, ABI 11) is bit-exact with it. Constant per tile: cached."""
+    _k = (fh, fw, th, tw)
+    _v = _box_idx_cache.get(_k)
+    if _v is None:
+        py, px = max(1, fh // th), max(1, fw // tw)
+        rh, rw = fh // py, fw // px
+        _v = (py, px, (np.arange(th) * rh / th).astype(np.int32),
+              (np.arange(tw) * rw / tw).astype(np.int32))
+        _box_idx_cache[_k] = _v
+    return _v
+
+
 def _mvk_place_plane(dstv, plane, th, tw):
     """resize_plane + assignation FUSIONNÉS (mvk_place → écrit la vue canvas en 1 passe).
     Indices nearest = MÊMES formules que resize_plane (pas entier, sinon troncature float),
@@ -2619,6 +2637,12 @@ def _mvk_place_plane(dstv, plane, th, tw):
             if fh == th and fw == tw:
                 return False
             if getattr(bobimxl, "mvk_box_into", lambda *a: False)(dstv, plane, fh // th, fw // tw):
+                return True
+        else:
+            # Non-integer ratio (ABI 11): resize_plane's box + nearest gather, done in C at the
+            # blocks the gather keeps — bit-exact, nothing materialised.
+            py, px, ri, ci = _box_idx_plan(fh, fw, th, tw)
+            if getattr(bobimxl, "mvk_box_idx_into", lambda *a: False)(dstv, plane, py, px, ri, ci):
                 return True
         _mvk_miss["place"] += 1
         return False
@@ -2658,8 +2682,9 @@ _FIELDS_DIRECT = bool(_MVK and _BOX and getattr(bobimxl, "_MVK_HAS_BOX_FIELDS", 
 def _place_fields(cy, cu, cv, f, vy, vh, vx, vw):
     """Box-reduce the WOVEN frame of `f` into the tile, reading the two field grains directly
     (mvk_box_fields, ABI 10): the full frame is never woven. Bit-exact with weave + mvk_box, and
-    with weave + copy at 1:1. Integer ratio on every plane, or False (the caller weaves; nothing
-    to undo: a plane that failed is rewritten with the others)."""
+    with weave + copy at 1:1. A non-integer ratio goes through mvk_box_idx (ABI 11), bit-exact with
+    weave + resize_plane. False if a plane cannot (the caller weaves; nothing to undo: a plane
+    that failed is rewritten with the others)."""
     if not _FIELDS_DIRECT:
         return False
     tops, bots = f.planes(f.vt), f.planes(f.vb)
@@ -2675,8 +2700,15 @@ def _place_fields(cy, cu, cv, f, vy, vh, vx, vw):
             d[0::2] = t
             d[1::2] = b
             continue
-        if th <= 0 or tw <= 0 or fh % th or fw % tw:
+        if th <= 0 or tw <= 0:
             return False
+        if fh % th or fw % tw:
+            # Non-integer ratio (ABI 11): box + gather of the woven frame, read from the fields.
+            py, px, ri, ci = _box_idx_plan(fh, fw, th, tw)
+            if not getattr(bobimxl, "mvk_box_idx_fields_into", lambda *a: False)(
+                    d, t, b, py, px, ri, ci):
+                return False
+            continue
         if not bobimxl.mvk_box_fields_into(d, t, b, fh // th, fw // tw):
             return False
     return True
