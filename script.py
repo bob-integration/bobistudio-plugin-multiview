@@ -6022,7 +6022,9 @@ _SRC_VARS = {{
     "src_scan":       lambda c: "entrelacé" if (c.get("in_scan") or "p") == "i" else "progressif",
     "src_colorimetrie": lambda c: str(c.get("in_colorimetry") or "—"),
     "src_projet":     lambda c: str(c.get("projet") or ""),
-    "src_audio":      lambda c: (c.get("audio_path") or "").removeprefix("/dev/shm/") or "—",
+    # The audio stream the window really reads — wired or derived from the video (2026-12-02):
+    # it showed « — » for a derived one, so two cells reading the same audio rendered apart.
+    "src_audio":      lambda c: _audio_name_for(c) or "—",
 }}
 for _n in range(2, 10):
     _SRC_VARS["src_label%d" % _n] = (lambda n: (lambda c: _src_label(c, n)))(_n)

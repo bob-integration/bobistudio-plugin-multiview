@@ -1,7 +1,10 @@
 {
-  "version": "0.116.42",
+  "version": "0.116.43",
   "date": "2026-12-02",
   "changes": {
+    "%src_audio% affiche le flux réellement lu (0.116.43)": [
+      "La variable %src_audio% affiche le flux audio que la fenêtre lit vraiment, y compris quand il est déduit de la vidéo (elle affichait « — » dans ce cas). Les vu-mètres lisaient déjà ce flux."
+    ],
     "Tuiles à rapport non entier réduites en C (0.116.42)": [
       "Une tuile dont la taille n'est pas une fraction entière de la source (par exemple 552×306 depuis du 1080) est réduite par le noyau C libbobi_mvk (ABI 11) au lieu de numpy, directement depuis les deux champs si la source est entrelacée. Résultat identique octet pour octet. Il faut l'image bobi-compute 0.88.0 ; sinon la tuile passe par numpy comme avant, comptée dans mvk_miss."
     ],
