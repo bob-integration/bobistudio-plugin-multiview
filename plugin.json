@@ -22,7 +22,7 @@
     "cpu_weight": "normal",
     "realtime": "monitoring"
   },
-  "version": "0.116.45",
+  "version": "0.116.46",
   "startup_splash": true,
   "settings_panel": false,
   "adapts_input": true,
@@ -289,6 +289,17 @@
           "label": "Champ seul (historique)"
         }
       ]
+    },
+    {
+      "key": "mvk_threads",
+      "hidden": true,
+      "type": "number",
+      "label": "Fils de calcul des noyaux C",
+      "min": 0,
+      "max": 16,
+      "default": 0,
+      "scope": "system",
+      "help": "Nombre de fils OpenMP des noyaux C de composition. 0 = automatique : les cœurs physiques du conteneur, au plus 4. Le même nombre vaut pour tout le processus. La variable d'environnement BOBI_MVK_THREADS, si elle est posée, l'emporte. Pris en compte au redémarrage du script. Ne vaut que pour un mur non découpé : sur un mur découpé par le tissu, l'assembleur et les shards restent en automatique."
     },
     {
       "key": "mvk",

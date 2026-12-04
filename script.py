@@ -238,6 +238,52 @@ _MVK = (not GPU) and _MVK_ON and bool(getattr(bobimxl, "mvk_available", lambda: 
 # tableau est bien hôte (isinstance cupy) — le chemin VRAM garde ses kernels cupy.
 _MVK_HOST = _MVK_ON and bool(getattr(bobimxl, "mvk_available", lambda: False)())
 
+# OPENMP TEAM SIZE OF THE C KERNELS (0.116.46), ported from the mixer (0.23.74). Priority: env
+# BOBI_MVK_THREADS (>= 1, explicit override, also read by bobimxl at load) > hidden param
+# `mvk_threads` (>= 1) > auto (0 or absent). A malformed value falls to the next level. Read once
+# at start (a startup key: changing it restarts the script), hence not exposed to macros.
+# AUTO IS NOT THE MIXER'S 1: that was measured on the PGM loop (lost time at the OpenMP barrier),
+# never on a wall. Auto stays bobimxl's default — PHYSICAL cores of the affinity, capped at 4 (the
+# cap protects DPDK cores from a container without cpuset, it is not an optimum). Measured
+# 2026-12-04 on dl-360-1: wall #1515 (shared pool) 4 threads, own 14.6 ms; assembler #1513
+# (cpuset 24-25) 2 threads, own 1.7 ms. Change auto only after measuring walls at 1/2/4.
+# ONE count per process: libbobi_mvk keeps a process-wide g_threads passed as num_threads(...).
+MVK_THREADS_MAX = 16
+
+
+def _mvk_threads_auto():
+    """Team size when nothing is set: bobimxl's default (physical cores, capped at 4)."""
+    fn = getattr(bobimxl, "_mvk_default_threads", None)
+    try:
+        return int(fn()) if fn else 1
+    except Exception:
+        return 1
+
+
+def _mvk_threads_resolve(param, env):
+    """(count, source) — source in env | config | auto. A malformed value falls to the next level.
+    `param` is the raw value, read at the call site straight from CONFIG with the key as a literal:
+    app/deploy.py finds the startup keys by that pattern, so reading it through another name
+    would make a change hot-apply silently instead of restarting the script."""
+    try:
+        n = int(str(env.get("BOBI_MVK_THREADS") or "0").strip())
+    except ValueError:
+        n = 0
+    if n >= 1:
+        return min(n, MVK_THREADS_MAX), "env"
+    try:
+        n = int(param or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 1:
+        return min(n, MVK_THREADS_MAX), "config"
+    return max(1, min(int(_mvk_threads_auto()), MVK_THREADS_MAX)), "auto"
+
+
+MVK_THREADS, MVK_THREADS_SOURCE = _mvk_threads_resolve(CONFIG.get("mvk_threads"), os.environ)
+if _MVK_HOST:
+    bobimxl.mvk_set_threads(MVK_THREADS)
+
 FLUX_CONFIG   = CONFIG.get("flux_config") or []
 # Blocs VU-mètres posés DIRECTEMENT sur le layout du MUR (indépendants de toute fenêtre) :
 # {{x,y,w,h (fractions 0..1 du MUR ENTIER — pas d'une cellule), channels, ch_start, scale,
@@ -1573,6 +1619,8 @@ metrics = {{"fps": 0.0, "inputs_latency_ms": {{}}, "own_latency_ms": None,
            "frames_missed_per_s": 0.0,
            "mvk": _MVK,                          # kernel compose fusionné C actif (chemin CPU)
            "mvk_threads": (getattr(bobimxl, "mvk_threads", lambda: 0)() if _MVK else 0),
+           "mvk_threads_requested": MVK_THREADS,      # resolved request (env > config > auto)
+           "mvk_threads_source": MVK_THREADS_SOURCE,  # env | config | auto
            "gpu": GPU, "gpu_name": _GPU_NAME,    # GPU = compositing accéléré cupy (sinon numpy CPU)
            "gpu_slice": GPU_SLICE,               # tranche VRAM active (opt-in gpu_slice, banc gate)
            "gpu_batch_bands": GPU_BATCH_BANDS if GPU_SLICE else None}}   # bandes/lot GPU (micro-batch)
