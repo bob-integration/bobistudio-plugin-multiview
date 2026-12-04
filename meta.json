@@ -1,7 +1,10 @@
 {
-  "version": "0.116.47",
+  "version": "0.116.48",
   "date": "2026-12-04",
   "changes": {
+    "Entrée entrelacée : un champ d'attente au lieu d'une image de retard (0.116.48)": [
+      "Quand le dernier champ arrivé d'une source entrelacée est un champ haut, le mur attend son champ bas au plus 3 ms au lieu de reculer d'une image entière. Le délai d'étage d'un shard 1080i baisse d'environ une période (20 ms) une image sur deux. L'attente n'est pas comptée dans le temps propre ; si la source est en retard plusieurs fois de suite, le mur cesse d'attendre jusqu'à ce qu'elle revienne à l'heure."
+    ],
     "Délai d'étage mesuré sur les murs à sortie entrelacée (0.116.47)": [
       "Le compteur delai_etage_trames (:8080) est aussi calculé quand le mur sort en entrelacé ; il restait vide sur ces murs. L'unité est le champ, la référence le champ haut.",
       "Nouveau relevé interlaced_read_trace (:8080) : pour chaque lecture d'une source entrelacée, le dernier champ arrivé, le champ retenu, son âge et le moment de la lecture dans la période."

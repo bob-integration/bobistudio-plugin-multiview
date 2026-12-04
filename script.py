@@ -606,6 +606,14 @@ SLICE_D2H_DIRECT = _as_bool(CONFIG.get("slice_d2h_direct", True))
 # au premier succès. Cf. le bloc commenté dans la boucle de moisson.
 _ATTENTE_KO_MAX = 3
 _attente_ko = {{}}     # i → échecs consécutifs sur l'index anticipé (0 = entrée à l'heure)
+# INTERLACED INPUT: WAIT FOR THE MISSING BOTTOM FIELD (0.116.48). When the newest field is a TOP
+# (even index), its bottom field is not there yet and weave used to step back a WHOLE frame. Measured
+# on shard 1518 (dl-360-1, 2026-12-04, interlaced_read_trace): reads at 0.2 ms into the period, the
+# next field lands ~1.5 ms later — one period lost every other frame, stage delay 3.5 periods.
+# Waiting up to FIELD_WAIT_NS for that one field gives 2.5. Same back-off as the slice path: after
+# _ATTENTE_KO_MAX consecutive misses (source late or dead) only non-blocking polls, until one hits.
+# The wait is excluded from own_latency (like the slice waits): it is not work.
+FIELD_WAIT_NS = 3_000_000
 if SLICE_MODE and not SLICE_ON:
     log(f"multiview: slice_mode demandé mais inéligible (gpu={{GPU}} sans gpu_slice "
         f"portrait={{_PORTRAIT}} h={{OUT_HEIGHT}}%{{SLICE_LINES}}) — whole-frame", "warning")
@@ -9101,6 +9109,7 @@ while True:
                     _statuses.append((i, "nosignal", "", None))
                 continue
             _n_newest = None
+            _field_wait_ns = 0
             if SLICE_ON and not src.get("interlaced"):
                 # MODE TRANCHE : viser le grain de TÊTE (peut être EN COURS d'écriture — un RX
                 # 2110 slice committe progressivement). On n'attend ICI que la 1ʳᵉ tranche ; les
@@ -9188,6 +9197,20 @@ while True:
             if got is not None and src.get("interlaced"):
                 if INTERLACE_MODE == "weave":
                     _n = got[0]
+                    if _n % 2 == 0 and bobimxl.HAS_SLICES:
+                        _tw0 = time.monotonic_ns()
+                        if _attente_ko.get(i, 0) >= _ATTENTE_KO_MAX:
+                            _gb_next = rd.get_slice_nonblocking(_n + 1, _TOUTES)
+                        else:
+                            _gb_next = rd.get_slice(_n + 1, _TOUTES, timeout_ns=FIELD_WAIT_NS)
+                        _field_wait_ns = time.monotonic_ns() - _tw0
+                        _sl_waited += _field_wait_ns
+                        if _gb_next is not None:
+                            _attente_ko[i] = 0
+                            got = _gb_next
+                            _n += 1
+                        else:
+                            _attente_ko[i] = _attente_ko.get(i, 0) + 1
                     _it, _ib = ((_n - 1, _n) if (_n % 2 == 1) else (_n - 2, _n - 1))
                     if _it >= 0:
                         _gt = rd.get(_it)
@@ -9223,6 +9246,7 @@ while True:
                 _now_tai = bobimxl.now_tai()
                 _ilace_trace.append(dict(
                     tile=i, out=_fi_out, newest=_n_newest, kept=fi, age_ms=round(_age_ms, 2),
+                    waited_ms=round(_field_wait_ns / 1e6, 2),
                     phase_ms=round((_now_tai % int(FRAME_INTERVAL * 1e9 / _GRAINS_PER_FRAME)) / 1e6, 2),
                     since_cycle_ms=round((time.time_ns() - ts_cycle_start) / 1e6, 2)))
             # TRANSIT (arrivée) = âge de la trame d'entrée (now_tai − dernière écriture producteur),
@@ -9506,7 +9530,7 @@ while True:
             # avec commit MXL progressif (l'aval démarre sur la 1ʳᵉ bande). CPU/paysage (gaté).
             # MODE TRANCHE : les historiques passent par le même canal que les horloges (tuiles
             # per-frame blendées bande par bande) — concaténés à _pf_tiles.
-            _sl_waited = _compose_bands(canvas_y, canvas_u, canvas_v, _slice_batch,
+            _sl_waited += _compose_bands(canvas_y, canvas_u, canvas_v, _slice_batch,
                                         _chrome_pre, _meter_tiles,
                                         ((_pf_tiles or []) + (_hist_tiles or [])) or None,
                                         fi_out=_fi_out) or 0
