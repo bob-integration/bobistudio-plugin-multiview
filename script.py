@@ -556,7 +556,8 @@ INPUT_LOCKED = (CADENCE == "input")
 _slm = CONFIG.get("slice_mode", False)
 SLICE_MODE  = _slm if isinstance(_slm, bool) else str(_slm).strip().lower() in ("1", "true", "yes", "on")
 SLICE_LINES = int(CONFIG.get("slice_lines") or 36)
-_TOUTES = bobimxl.MXL_GRAIN_VALID_SLICES_ALL   # cf. lecture des entrées : le mur exige le grain COMPLET
+_TOUTES = bobimxl.MXL_GRAIN_VALID_SLICES_ALL   # whole grain: fields, and reads outside the slice path
+_FIRST_SLICE = 1   # slice path: _compose_bands waits for the rest band by band (cf. tile reads)
 # ── GPU SLICE (squelette banc gate ; verdicts dans meta.json) ──────────────────────────────
 # `gpu_slice` (OPT-IN, défaut off) lève l'exclusion GPU du mode tranche : composition bande par
 # bande EN VRAM — H2D par bande (staging épinglé groupé par bande, _gpu_place_band), blends
@@ -606,6 +607,13 @@ SLICE_D2H_DIRECT = _as_bool(CONFIG.get("slice_d2h_direct", True))
 # au premier succès. Cf. le bloc commenté dans la boucle de moisson.
 _ATTENTE_KO_MAX = 3
 _attente_ko = {{}}     # i → échecs consécutifs sur l'index anticipé (0 = entrée à l'heure)
+# BACK-OFF IS NOT FOREVER (0.116.49). In back-off a tile only POLLS (non-blocking) at the tick. With
+# band-following, an on-time source publishes its first band 1-3 ms AFTER the tick: the poll then
+# always fails, and a tile that entered back-off once (sources restarting together) stayed one
+# frame late for good (assembler of dl380-1, 2026-12-04: stage delay 0 -> 1, never back). Every
+# _ATTENTE_RETRY-th miss is a real (bounded) wait again: worst case 3 ms per 0.5 s for a source
+# that really is late.
+_ATTENTE_RETRY = 25
 # INTERLACED INPUT: WAIT FOR THE MISSING BOTTOM FIELD (0.116.48). When the newest field is a TOP
 # (even index), its bottom field is not there yet and weave used to step back a WHOLE frame. Measured
 # on shard 1518 (dl-360-1, 2026-12-04, interlaced_read_trace): reads at 0.2 ms into the period, the
@@ -638,8 +646,18 @@ if FLOW:
                               # le CIBLAGE d'index (collecte + open_grain(fi_out)), pas le pacing
     GENLOCK = True
 def _grid_next(now_s, interval_s):
+    """Next grid instant after `now_s`, on the time.time() scale but aligned on the TAI grid.
+
+    The loop sleeps on time.time() (CLOCK_REALTIME); MXL indexes are TAI. Flooring REALTIME put
+    the ticks on UTC multiples of the period: right at 50p only because TAI−UTC (37 s) is a whole
+    number of periods; at 59.94 or 29.97 the ticks sat a fraction of a slot off the grid every
+    other producer uses (dl380-1, 2026-12-04). The REALTIME→TAI offset is read at each call."""
     import math as _m
-    return (_m.floor(now_s / interval_s) + 1) * interval_s
+    try:
+        _off = (bobimxl.now_tai() - time.time_ns()) / 1e9
+    except Exception:
+        _off = 0.0
+    return (_m.floor((now_s + _off) / interval_s) + 1) * interval_s - _off
 
 TALLY_COLORS = {{
     # fill : rouge seulement quand le signal rouge est actif
@@ -8997,8 +9015,14 @@ while True:
             time.sleep(wait)
 
     ts_cycle_start = time.time_ns()   # début du compositing (après l'attente de grille) → own_latency
-    # cf. DEADLINE WITNESS: due one slot after the targeted grid slot, else one period after the start
-    _dw_due = (int((next_frame_time + FRAME_INTERVAL) * 1e9) if GENLOCK and not INPUT_LOCKED
+    # cf. DEADLINE WITNESS: due one slot after the targeted grid slot, else one period after the start.
+    # FLOW (0.116.49): the cycle FOLLOWS its sources' grain of slot k band by band, and their last
+    # band lands at the end of the slot — finishing a little after the next tick is the design,
+    # not a miss (measured on dl380-1: +2 ms, 80 % of cycles "missed" with the generic rule). The
+    # real limit is half a period after the next tick: past it, the next cycle starts on grid
+    # index k+2 and slot k+1 is never written — counted below from the indexes written.
+    _dw_due = (int((next_frame_time + (1.5 if FLOW else 1.0) * FRAME_INTERVAL) * 1e9)
+               if GENLOCK and not INPUT_LOCKED
                else ts_cycle_start + int(FRAME_INTERVAL * 1e9))
     # Chien de garde : cette trame commence ICI. Le ring d'échantillons est NEUF à chaque trame —
     # on profile tout le cycle et on décidera à la fin s'il valait la peine d'être retenu.
@@ -9013,7 +9037,22 @@ while True:
     # FLOW : index d'epoch CIBLE de cette trame (grille TAI) — les tuiles visent le grain fi_out
     # de LEUR source et la sortie est écrite à ce même index (alignement inter-étages du tissu).
     # _next_index en mode tai = lecture pure de la grille (aucun effet de bord).
-    _fi_out = out_writer._next_index() if FLOW else None
+    # on_grid: a tick that finds its slot already written stays on the grid (frame dropped,
+    # counted) instead of writing one slot ahead for good — cf. bobimxl.Writer.next_index.
+    _fi_out = out_writer.next_index(on_grid=True) if FLOW else None
+    # FLOW: slots skipped / already written, counted from the indexes themselves (exact, and the
+    # grid re-lock below no longer counts in flow, to count each slot once).
+    _flow_drop = False
+    if FLOW and _fi_out is not None:
+        _prev_out = int(getattr(out_writer, "_last_idx", -1))
+        if _prev_out >= 0:
+            if _fi_out <= _prev_out:
+                _flow_drop = True          # slot already written: open_grain drops this frame
+            elif _fi_out - _prev_out > 1:
+                _gap = int(_fi_out - _prev_out - 1)
+                _rate_total["missed"] += _gap
+                if _DW is not None:
+                    _DW.skipped(_gap)
     ts_out = ts_cycle_start           # défini AVANT le try : si le rendu plante (garde-fou), own_lat.push
                                       # ci-dessous ne lève plus NameError (le crash qui tuait la boucle).
     _sl_waited = 0                    # mode tranche : attentes get_slice de la trame (exclues de own)
@@ -9138,16 +9177,15 @@ while True:
                         if SHOW_NO_SIGNAL:
                             _statuses.append((i, "nosignal", "", None))
                         continue
-                    # ★ TOUTES les tranches, pas UNE (corrigé le 2026-08-09).
-                    # `get_slice(idx, 1)` rend dès qu'UNE tranche est valide, et renvoie une vue du
-                    # grain ENTIER — le contrat dit de lire `grainInfo.validSlices` pour savoir ce
-                    # qui est réellement là. On ne le lisait pas : on composait la vue complète.
-                    # Inoffensif tant que les entrées ne sont pas tranchées (1 tranche = le grain),
-                    # ce qui est le cas aujourd'hui. Mais dès qu'une entrée arrive par bandes — flux
-                    # tranché, ou réplication RDMA à petit `maxSyncBatchSizeHint` — le mur
-                    # composerait des tuiles remplies à 1/30. Le mur n'est PAS un consommateur
-                    # progressif : il lui faut la trame entière, il doit donc la DEMANDER.
-                    # Cesse de valoir si la boucle de composition devient elle-même par bandes.
+                    # ★ THE FIRST SLICE, NOT THE WHOLE GRAIN (0.116.49). Since 2026-08-09 this read
+                    # asked for ALL slices, on the premise that the view was composed whole without
+                    # reading `grainInfo.validSlices`. Not true on this path: every tile goes to
+                    # _compose_bands, which starts from `gi.validSlices` (valid0) and waits for each
+                    # band's source rows before touching them. Asking for the whole grain here made
+                    # flow a whole-frame read in disguise: the grid grain was never complete within
+                    # 3 ms, so each tile fell back to the last COMPLETE grain — +1 frame per shard
+                    # (dl380-1, 2026-12-04: delai_etage_trames 2.0, slice waits 0, fallbacks 0).
+                    # Nothing else reads the tile's pixels before _compose_bands (freeze = index).
                     _tgt = (_fi_out if (_hi == bobimxl.MXL_UNDEFINED_INDEX or abs(_hi - _fi_out) <= 2)
                             else _hi)
                     # ★ L'ATTENTE DOIT ÊTRE UN REPLI, PAS UN IMPÔT PAR TRAME (2026-08-10).
@@ -9166,16 +9204,17 @@ while True:
                     # l'heure (un seul succès suffit) — l'alignement genlock normal, où le grain
                     # visé est déjà là, ne paie jamais d'attente et n'est donc pas concerné.
                     _anticipe = (_tgt != _hi)
-                    if _anticipe and _attente_ko.get(i, 0) >= _ATTENTE_KO_MAX:
-                        got = rd.get_slice_nonblocking(_tgt, _TOUTES)
+                    _ko = _attente_ko.get(i, 0)
+                    if _anticipe and _ko >= _ATTENTE_KO_MAX and _ko % _ATTENTE_RETRY:
+                        got = rd.get_slice_nonblocking(_tgt, _FIRST_SLICE)
                     else:
-                        got = rd.get_slice(_tgt, _TOUTES, timeout_ns=3_000_000)
+                        got = rd.get_slice(_tgt, _FIRST_SLICE, timeout_ns=3_000_000)
                     if _anticipe:
                         _attente_ko[i] = 0 if got is not None else _attente_ko.get(i, 0) + 1
                     if got is None and _tgt != _hi and _hi != bobimxl.MXL_UNDEFINED_INDEX:
-                        got = rd.get_slice(_hi, _TOUTES, timeout_ns=1_000_000)  # retard → grain courant
+                        got = rd.get_slice(_hi, _FIRST_SLICE, timeout_ns=1_000_000)  # retard → grain courant
                 elif _hi != bobimxl.MXL_UNDEFINED_INDEX:
-                    got = rd.get_slice(_hi, _TOUTES, timeout_ns=2_000_000)
+                    got = rd.get_slice(_hi, _FIRST_SLICE, timeout_ns=2_000_000)
                 if got is None:
                     got = rd.get_latest()
             else:
@@ -9199,7 +9238,8 @@ while True:
                     _n = got[0]
                     if _n % 2 == 0 and bobimxl.HAS_SLICES:
                         _tw0 = time.monotonic_ns()
-                        if _attente_ko.get(i, 0) >= _ATTENTE_KO_MAX:
+                        _ko = _attente_ko.get(i, 0)
+                        if _ko >= _ATTENTE_KO_MAX and _ko % _ATTENTE_RETRY:
                             _gb_next = rd.get_slice_nonblocking(_n + 1, _TOUTES)
                         else:
                             _gb_next = rd.get_slice(_n + 1, _TOUTES, timeout_ns=FIELD_WAIT_NS)
@@ -9575,7 +9615,7 @@ while True:
         _t_output.push((ts_out - _t_after_overlays) / 1e6)
         _bake_ctr["frames"] += 1
         _rate_total["frames"] += 1     # compteur MONOTONE des trames RÉELLEMENT composées+émises
-        if _DW is not None:
+        if _DW is not None and not _flow_drop:   # a dropped frame's slot is counted as a gap
             _DW.done(_dw_due, ts_out)
         if _frame_neuve:
             _rate_total["neuves"] += 1
@@ -9673,7 +9713,7 @@ while True:
                 # attendu et le prochain. C'est LE signal de santé (« ai-je perdu des images ? ») —
                 # ne plus le déduire d'un fps bruité. 0 = le mur tient sa grille.
                 _miss = int(round((_nft - next_frame_time) / FRAME_INTERVAL))
-                if _miss > 0:
+                if _miss > 0 and not FLOW:     # FLOW: counted from the indexes written (cf. _fi_out)
                     _rate_total["missed"] += _miss
                     if _DW is not None:
                         _DW.skipped(_miss)

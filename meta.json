@@ -1,7 +1,15 @@
 {
-  "version": "0.116.48",
+  "version": "0.116.49",
   "date": "2026-12-04",
   "changes": {
+    "Tissu en tranches : les shards composent le grain de leur créneau (0.116.49)": [
+      "En mode tranche, une tuile ne demande plus le grain entier de sa source avant de composer : elle part de la première tranche et la composition attend chaque bande au fil de son arrivée, comme prévu. Avant, le grain du créneau n'était jamais complet à temps et chaque tuile retombait sur la dernière image complète : une image de plus par shard.",
+      "Un shard qui trouve son créneau déjà écrit (après un top en retard) reste sur la grille au lieu d'écrire un créneau d'avance pour de bon.",
+      "La grille des tops est calée sur le TAI, comme les index MXL ; à 50p rien ne change, à 59,94 ou 29,97 les tops étaient décalés d'une fraction de créneau.",
+      "Échéances en mode tranche suivi (flow) : un shard qui suit ses sources bande par bande finit normalement un peu après le top suivant ; l'échéance est désormais ce top plus une demi-période (au-delà, un créneau serait sauté). Les créneaux sautés sont comptés une fois, à partir des index écrits.",
+      "Une tuile mise en attente après trois échecs refait une vraie attente toutes les 25 tentatives : elle ne reste plus bloquée une image en retard (vu sur l'assembleur de dl380-1). Même correction pour l'attente du champ bas (0.116.48).",
+      "Mesuré sur dl380-1 (mire → mur découpé → 2110 → dl-360-1, marge de sortie 12 ms) : 13,46 ms jusqu'à la première tranche au lieu de 44,45, écart RTP − contenu 0 au lieu de 40 ms."
+    ],
     "Entrée entrelacée : un champ d'attente au lieu d'une image de retard (0.116.48)": [
       "Quand le dernier champ arrivé d'une source entrelacée est un champ haut, le mur attend son champ bas au plus 3 ms au lieu de reculer d'une image entière. Le délai d'étage d'un shard 1080i baisse d'environ une période (20 ms) une image sur deux. L'attente n'est pas comptée dans le temps propre ; si la source est en retard plusieurs fois de suite, le mur cesse d'attendre jusqu'à ce qu'elle revienne à l'heure."
     ],
