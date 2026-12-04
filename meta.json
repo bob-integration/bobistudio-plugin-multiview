@@ -1,7 +1,10 @@
 {
-  "version": "0.116.44",
+  "version": "0.116.45",
   "date": "2026-12-04",
   "changes": {
+    "Onglet Réglages du multiview (0.116.45)": [
+      "Le multiview a son propre onglet dans Réglages : l'écran de démarrage (auparavant dans Réglages → Marque) et le tissu de composition (auparavant dans Réglages → MXL) y sont regroupés."
+    ],
     "Panneau de fenêtre appliqué à toute la sélection (0.116.44)": [
       "Avec plusieurs fenêtres sélectionnées (Maj + clic), un réglage d'habillage du panneau (modèle de PiP, nom affiché, tally, couleurs, VU, ANC) s'applique à toutes, pas seulement à la fenêtre de référence. Seul le réglage touché est recopié. La source vidéo et audio, l'index TSL et la géométrie restent propres à chaque fenêtre. Un seul Ctrl+Z défait le geste."
     ],

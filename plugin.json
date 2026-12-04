@@ -22,7 +22,7 @@
     "cpu_weight": "normal",
     "realtime": "monitoring"
   },
-  "version": "0.116.44",
+  "version": "0.116.45",
   "startup_splash": true,
   "settings_panel": false,
   "adapts_input": true,
@@ -40,7 +40,9 @@
     "extra_js": "multiview.js",
     "extra_css": "multiview.css",
     "monitoring_html": "monitoring.html",
-    "monitoring_js": "monitoring.js"
+    "monitoring_js": "monitoring.js",
+    "settings_tab": "settings_tab.html",
+    "settings_group": "signal"
   },
   "monitoring": {
     "label": "Détail Multiviews",

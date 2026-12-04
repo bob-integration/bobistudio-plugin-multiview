@@ -1,0 +1,179 @@
+{#- Multiview settings tab. Declared by plugin.json (`ui.settings_tab`), rendered by the
+    orchestrator inside its own tab panel (see plugins/AUTHORING.md, « Settings tab »).
+    Both settings are CLUSTER settings saved through /api/settings: this tab only gathers them
+    under the plugin that uses them. `splash_plugins` = labels of the installed plugins that
+    declare `startup_splash` (given by the orchestrator, never written here). -#}
+<section class="mv-settings-splash">
+    <h2>{{ _('plugin.multiview.settings.splash.title') }}</h2>
+    <div class="meta" style="margin-bottom:var(--space-3)">{{ _('plugin.multiview.settings.splash.intro') }}</div>
+    <div class="form splash-form">
+        <div class="splash-layout">
+            <div class="splash-fields">
+                <div class="identity-field">
+                    <label>{{ _('plugin.multiview.settings.splash.enabled') }}</label>
+                    <button type="button" id="s_splash_enabled" class="ctl-push ctl-push--led" role="switch"
+                            aria-pressed="true" onclick="this.setAttribute('aria-pressed', this.getAttribute('aria-pressed') !== 'true'); apercuSplash()">{{ _('plugin.multiview.settings.splash.enabled_on') }}</button>
+                </div>
+                <div class="identity-field">
+                    <label for="s_splash_bg">{{ _('plugin.multiview.settings.splash.bg') }}</label>
+                    <input type="color" id="s_splash_bg" class="ctl-color" value="#000000" oninput="apercuSplash()">
+                </div>
+                <div class="identity-field">
+                    <label for="s_splash_logo_pct">{{ _('plugin.multiview.settings.splash.logo_pct') }}</label>
+                    <input type="number" id="s_splash_logo_pct" min="0" max="90" step="1" value="25" oninput="apercuSplash()">
+                    <p class="identity-hint">{{ _('plugin.multiview.settings.splash.logo_pct_help') }}</p>
+                </div>
+                <div class="identity-field">
+                    <label for="s_splash_text">{{ _('plugin.multiview.settings.splash.text') }}</label>
+                    <select id="s_splash_text" onchange="apercuSplash()">
+                        <option value="none">{{ _('plugin.multiview.settings.splash.text_none') }}</option>
+                        <option value="name">{{ _('plugin.multiview.settings.splash.text_name') }}</option>
+                        <option value="custom">{{ _('plugin.multiview.settings.splash.text_custom') }}</option>
+                    </select>
+                    <input type="text" id="s_splash_text_custom" class="identity-input" maxlength="120"
+                           placeholder="{{ _('plugin.multiview.settings.splash.text_custom_ph') }}" oninput="apercuSplash()">
+                </div>
+                <div class="identity-field">
+                    <label for="s_splash_text_pct">{{ _('plugin.multiview.settings.splash.text_pct') }}</label>
+                    <input type="number" id="s_splash_text_pct" min="1" max="30" step="1" value="5" oninput="apercuSplash()">
+                </div>
+                <div class="identity-field">
+                    <label for="s_splash_text_color">{{ _('plugin.multiview.settings.splash.text_color') }}</label>
+                    <input type="color" id="s_splash_text_color" class="ctl-color" value="#ffffff" oninput="apercuSplash()">
+                </div>
+            </div>
+            <div class="splash-preview-wrap">
+                <canvas id="splash-preview" width="640" height="360" aria-label="{{ _('plugin.multiview.settings.splash.preview') }}"></canvas>
+                <p class="identity-hint">{{ _('plugin.multiview.settings.splash.preview_help') }}</p>
+            </div>
+        </div>
+        <p class="identity-hint">{{ _('plugin.multiview.settings.splash.applies', plugins=splash_plugins) }}</p>
+        <div class="identity-actions">
+            <button class="btn btn-green" type="button" onclick="enregistrerSplash()">{{ _('plugin.multiview.settings.splash.save') }}</button>
+            <span id="save-splash-result" class="meta"></span>
+        </div>
+    </div>
+</section>
+
+<section class="mv-settings-fabric">
+    <h2>{{ _('plugin.multiview.settings.fabric.title') }}</h2>
+    <div class="meta" style="margin-bottom:var(--space-3)">{{ _('plugin.multiview.settings.fabric.intro') }}</div>
+    <div class="form">
+        <div class="identity-field">
+            <label>{{ _('plugin.multiview.settings.fabric.auto') }}</label>
+            <button type="button" id="s_fabric_auto" class="ctl-push ctl-push--led" role="switch"
+                    aria-pressed="false" onclick="this.setAttribute('aria-pressed', this.getAttribute('aria-pressed') !== 'true')">{{ _('plugin.multiview.settings.fabric.auto_on') }}</button>
+            <p class="identity-hint">{{ _('plugin.multiview.settings.fabric.auto_help') }}</p>
+        </div>
+        <div class="identity-field">
+            <label for="s_fabric_budget_ms">{{ _('plugin.multiview.settings.fabric.budget') }}</label>
+            <input type="number" id="s_fabric_budget_ms" min="5" max="100" step="1" value="20">
+            <p class="identity-hint">{{ _('plugin.multiview.settings.fabric.budget_help') }}</p>
+        </div>
+        <div class="identity-actions">
+            <button class="btn btn-green" type="button" onclick="enregistrerFabric()">{{ _('plugin.multiview.settings.fabric.save') }}</button>
+            <span id="fabric_msg" class="meta" role="status"></span>
+        </div>
+    </div>
+</section>
+
+<script>
+// Labels: the plugin's catalogue (plugin.multiview.*) and the core's generic messages.
+const _mvT = (k) => (window.t ? window.t(k) : k);
+// ── Startup splash (cf. app/splash.py) ─────────────────────────────────────────────────────
+// The preview draws what the container renders (bobimxl.render_splash): same layout, same
+// proportions of the frame height, on a 16:9 frame. The name is an example.
+const SPLASH_KEYS = ['splash_bg', 'splash_logo_pct', 'splash_text', 'splash_text_custom',
+                     'splash_text_pct', 'splash_text_color'];
+let _splashLogo = null;
+function chargerSplash(s) {
+    const sw = document.getElementById('s_splash_enabled');
+    if (!sw) return;
+    sw.setAttribute('aria-pressed', s.splash_enabled === false ? 'false' : 'true');
+    SPLASH_KEYS.forEach(k => {
+        const el = document.getElementById('s_' + k);
+        if (el && s[k] !== undefined && s[k] !== null) el.value = (k.endsWith('_color') || k === 'splash_bg') ? String(s[k]).toLowerCase() : s[k];
+    });
+    _splashLogo = null;
+    if (s.brand_logo_url) {
+        const im = new Image();
+        im.onload = () => { _splashLogo = im; apercuSplash(); };
+        im.src = s.brand_logo_url;
+    }
+    apercuSplash();
+}
+function apercuSplash() {
+    const cv = document.getElementById('splash-preview');
+    if (!cv) return;
+    const v = id => document.getElementById(id).value;
+    const on = document.getElementById('s_splash_enabled').getAttribute('aria-pressed') === 'true';
+    const W = cv.width, H = cv.height, g = cv.getContext('2d');
+    g.fillStyle = on ? v('s_splash_bg') : '#000000';
+    g.fillRect(0, 0, W, H);
+    document.getElementById('s_splash_text_custom').style.display = v('s_splash_text') === 'custom' ? '' : 'none';
+    if (!on) return;
+    let lw = 0, lh = 0;
+    const lp = Math.max(0, Math.min(90, +v('s_splash_logo_pct') || 0));
+    if (_splashLogo && lp > 0) {
+        lh = H * lp / 100; lw = _splashLogo.width * lh / Math.max(1, _splashLogo.height);
+        if (lw > W * 0.9) { lw = W * 0.9; lh = _splashLogo.height * lw / Math.max(1, _splashLogo.width); }
+    }
+    const mode = v('s_splash_text');
+    const text = mode === 'name' ? _mvT('plugin.multiview.settings.splash.example_name') : (mode === 'custom' ? v('s_splash_text_custom').trim() : '');
+    const size = Math.max(8, H * Math.max(1, Math.min(30, +v('s_splash_text_pct') || 5)) / 100);
+    g.font = 'bold ' + size + 'px "DejaVu Sans", sans-serif';
+    const gap = (lh && text) ? H * 0.04 : 0;
+    let y = (H - (lh + gap + (text ? size : 0))) / 2;
+    if (lh) { g.drawImage(_splashLogo, (W - lw) / 2, y, lw, lh); y += lh + gap; }
+    if (text) {
+        g.fillStyle = v('s_splash_text_color');
+        g.textAlign = 'center'; g.textBaseline = 'top';
+        g.fillText(text, W / 2, y);
+    }
+}
+async function enregistrerSplash() {
+    const payload = {splash_enabled: document.getElementById('s_splash_enabled').getAttribute('aria-pressed') === 'true'};
+    SPLASH_KEYS.forEach(k => { payload[k] = document.getElementById('s_' + k).value; });
+    const out = document.getElementById('save-splash-result');
+    const r = await fetch('/api/settings', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok) { out.style.color = 'var(--status-running-fg)'; out.textContent = _mvT('plugin.multiview.settings.splash.saved'); }
+    else { out.style.color = 'var(--status-stopped-fg)'; out.textContent = '✕ ' + (d.error || _mvT('settings.js.error')); }
+}
+
+// ── Composition fabric (cf. app/deploy.py, fabric_auto / fabric_budget_ms) ────────────────
+const _MV_ON = ['1', 'true', 'yes', 'on'];
+function chargerFabric(s) {
+    const sw = document.getElementById('s_fabric_auto');
+    const bg = document.getElementById('s_fabric_budget_ms');
+    if (!sw) return;
+    sw.setAttribute('aria-pressed', _MV_ON.includes(String(s.fabric_auto ?? '').toLowerCase()) ? 'true' : 'false');
+    if (bg) bg.value = s.fabric_budget_ms ?? 20;
+}
+async function enregistrerFabric() {
+    const msg = document.getElementById('fabric_msg');
+    msg.textContent = '…'; msg.style.color = 'var(--text-muted)';
+    const payload = {
+        fabric_auto: document.getElementById('s_fabric_auto').getAttribute('aria-pressed') === 'true' ? 'on' : 'off',
+        fabric_budget_ms: parseInt(document.getElementById('s_fabric_budget_ms').value) || 20,
+    };
+    try {
+        const r = await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const j = await r.json().catch(() => ({}));
+        const ok = r.ok && j.status === 'ok';
+        msg.textContent = ok ? _mvT('settings.js.saved_30s') : '✕ ' + (j.error || _mvT('settings.js.error'));
+        msg.style.color = ok ? 'var(--status-running-fg)' : 'var(--status-stopped-fg)';
+    } catch (e) { msg.textContent = '✕ ' + e.message; msg.style.color = 'var(--status-stopped-fg)'; }
+}
+
+// One read of the settings for both sections, when the page is ready.
+document.addEventListener('DOMContentLoaded', async () => {
+    try {
+        const s = await (await fetch('/api/settings')).json();
+        chargerSplash(s);
+        chargerFabric(s);
+    } catch (e) { /* the fields keep their defaults; saving still works */ }
+});
+</script>
