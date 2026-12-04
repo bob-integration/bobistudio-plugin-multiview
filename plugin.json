@@ -22,7 +22,7 @@
     "cpu_weight": "normal",
     "realtime": "monitoring"
   },
-  "version": "0.116.49",
+  "version": "0.116.50",
   "startup_splash": true,
   "settings_panel": false,
   "adapts_input": true,

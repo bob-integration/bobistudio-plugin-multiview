@@ -1,7 +1,13 @@
 {
-  "version": "0.116.49",
+  "version": "0.116.50",
   "date": "2026-12-04",
   "changes": {
+    "Mode tranche : les bandes se composent dans l'ordre d'arrivée des sources (0.116.50)": [
+      "En mode tranche (CPU), le mur compose un morceau de bande dès que les lignes de sa source sont arrivées, au lieu d'attendre que toutes les bandes du dessus soient faites ; il publie toujours l'image de haut en bas. Deux tuiles empilées dont la source du bas est déjà là ne s'attendent plus : le travail de la tuile du bas se fait pendant que celle du haut arrive. Résultat identique octet pour octet. Les chemins GPU gardent l'ordre de haut en bas. Nouveau compteur slice.ahead (morceaux posés en avance).",
+      "Les lignes de chroma nécessaires à une bande sont aussi comptées : sur une tuile au bord impair en 4:2:0 avec un rapport non entier, la chroma d'une bande lisait une ligne source au-delà de sa luma.",
+      "Compteurs cumulés slice.fallbacks_total et slice.dormant_total sur :8080 : slice.fallbacks ne valait que pour une image, si bien qu'une tuile reprise de temps en temps de l'image précédente ne se voyait jamais.",
+      "Mesuré sur dl380-1 (mur 2×2 découpé en rangées, sortie 2110 à 14 ms de marge) : 15,45 ms de bout en bout jusqu'à la première tranche, 0 image déchirée sur 6000. À 12 ms de marge, la sortie envoie la dernière bande de la rangée du haut avant qu'elle soit composée (23 % de vignettes déchirées)."
+    ],
     "Tissu en tranches : les shards composent le grain de leur créneau (0.116.49)": [
       "En mode tranche, une tuile ne demande plus le grain entier de sa source avant de composer : elle part de la première tranche et la composition attend chaque bande au fil de son arrivée, comme prévu. Avant, le grain du créneau n'était jamais complet à temps et chaque tuile retombait sur la dernière image complète : une image de plus par shard.",
       "Un shard qui trouve son créneau déjà écrit (après un top en retard) reste sur la grille au lieu d'écrire un créneau d'avance pour de bon.",

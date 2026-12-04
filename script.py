@@ -8180,6 +8180,14 @@ _lag_frames = {{}}         # mode input-locked : retard par shm = nb de composes
 # Backoff des entrées mortes (mode tranche) : ti → [fi_bloqué, timeouts_consécutifs]. Persistant
 # ENTRE les trames (module) ; réarmé dès que la tête de la tuile dépasse fi_bloqué.
 _sl_backoff = {{}}
+# CUMULATIVE slice counters (0.116.50): `slice.fallbacks` / `slice.dormant` describe ONE frame (the
+# last one before the metrics refresh), so a tile falling back now and then — a torn tile, part of
+# its bands from the previous grain — never showed (dl380-1, 2026-12-04: 39 % torn frames measured
+# end to end, 0 on every :8080 sample). [fallbacks, dormant frames] since start.
+_sl_totals = [0, 0]
+# Slice mode, CPU path: compose bands in ARRIVAL order, commit in prefix order (2026-12-04, cf.
+# ★ ARRIVAL ORDER in _compose_bands). False = the strict top-to-bottom loop of 0.116.49.
+SLICE_BY_ARRIVAL = True
 
 def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=None):
     """MODE TRANCHE — compose et PUBLIE la trame BANDE PAR BANDE (SLICE_LINES lignes/bande).
@@ -8292,7 +8300,7 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
             pf_tiles = [t[:4] + tuple(_to_xp(p) for p in t[4:]) for t in pf_tiles]
         _sl_up_ns += time.time_ns() - _ts_up
     _deadl = time.monotonic() + FRAME_INTERVAL * 1.5   # garde-fou GLOBAL (borne dure de la trame)
-    _sl_dbg = [len(batch), -1, 0, 0, 0]   # [tuiles, valid0, attentes, replis, dormantes]
+    _sl_dbg = [len(batch), -1, 0, 0, 0, 0]   # [tuiles, valid0, attentes, replis, dormantes, ahead]
     # état mutable par tuile : plans (rebindés au repli grain complet), tranches valides, colonnes.
     # FAST-PATH ratio ENTIER (grilles 2×2/3×3…) : vues STRIDÉES pré-calculées (comme resize_plane)
     # → placement de bande = simple slice-assign (~8 µs vs ~120 µs np.ix_ 2D, mesuré : le np.ix_
@@ -8391,6 +8399,7 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
             _sl_backoff.pop(ti, None); _bk = None
         if _bk is not None and _bk[1] >= 2:
             _sl_dbg[4] += 1
+            _sl_totals[1] += 1
             g = rd.get(fi - 1, timeout_ns=2_000_000)
             if g is not None:
                 _v = g[2]
@@ -8404,125 +8413,105 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
                    total, valid0, max(1, in_h // max(1, total)),
                    _tile_views(sy, su, sv, in_h, in_w, vh, vw),
                    int(FRAME_INTERVAL * 1e9)])   # budget d'attente PAR TUILE (découplage)
-    _bstage = []   # GPU SLICE : bandes source du LOT en cours → 1 H2D groupé au lot complet
-    for k in range(nb):
-        b0 = k * SLICE_LINES; b1 = b0 + SLICE_LINES
-        for t in st:
-            ti, rd, fi, sy, su, sv, in_h, in_w, vy, vh, vx, vw, total, valid, islh, tv = t[:16]
-            a = max(vy, b0); b = min(vy + vh, b1)
-            if a >= b:
-                continue
-            # dernière ligne SOURCE (plan Y) requise par cette bande (nearest = même mapping que
-            # resize_plane) → nb de tranches source nécessaires (convention : k tranches = lignes
-            # [0, k·islh) valides sur les 3 plans, chroma compris).
-            need_row = ((b - 1 - vy) * in_h) // vh
-            if _BOX and tv[0] == "v":
-                # ★ En box, la bande n'a pas besoin de la SEULE ligne échantillonnée mais de TOUT
-                # le bloc : fy−1 lignes source de plus. Sans ce décalage, la dernière ligne de
-                # chaque bande serait moyennée avec des lignes que le producteur n'a pas encore
-                # écrites — bandes souillées, et d'autant plus visibles que la grille est fine.
-                need_row = (b - vy) * tv[9] - 1
-            need_k = min(total, need_row // islh + 1)
-            if _sl_dbg[1] < 0:
-                _sl_dbg[1] = valid
-            if need_k > valid:
-                _sl_dbg[2] += 1
-                # Budget PAR TUILE (t[16], durcissement) : une tuile en retard n'entame QUE son
-                # propre budget — les autres gardent le leur (plus de couplage par le budget
-                # global, qui reste la borne dure de la trame).
-                _left = min(_deadl - time.monotonic(), t[16] / 1e9)
-                _w0 = time.monotonic()
-                g = rd.get_slice(fi, need_k, timeout_ns=max(1, int(_left * 1e9))) if _left > 0 else None
-                _dw = int((time.monotonic() - _w0) * 1e9)
-                wait_ns += _dw; t[16] -= _dw
-                if g is not None:
-                    valid = t[13] = max(need_k, int(g[1].validSlices or need_k))
-                else:
-                    # budget épuisé / producteur en retard → REPLI sur le dernier grain COMPLET
-                    # (les bandes déjà posées de cette tuile restent celles du grain fi → très
-                    # léger tearing d'UNE image sur la tuile en retard, jamais de blocage) +
-                    # comptage backoff : 2 timeouts consécutifs sur le MÊME grain → dormante.
-                    _bk = _sl_backoff.get(ti)
-                    _sl_backoff[ti] = [fi, (_bk[1] + 1 if _bk and _bk[0] == fi else 1)]
-                    g = rd.get(fi - 1, timeout_ns=2_000_000)
-                    if g is not None:
-                        _v = g[2]
-                        _yb = in_w * in_h * _BPS
-                        _ub = (in_w // _CW) * (in_h // _CH) * _BPS
-                        t[3] = sy = _v[:_yb].view(_NP_DT).reshape(in_h, in_w)
-                        t[4] = su = _v[_yb:_yb + _ub].view(_NP_DT).reshape(in_h//_CH, in_w//_CW)
-                        t[5] = sv = _v[_yb + _ub:_yb + 2*_ub].view(_NP_DT).reshape(in_h//_CH, in_w//_CW)
-                        t[15] = _tile_views(sy, su, sv, in_h, in_w, vh, vw)
-                    tv = t[15]
-                    _sl_dbg[3] += 1
-                    valid = t[13] = total          # plus aucune attente pour les bandes suivantes
-            # placement : en micro-batch le gather est fait AU LOT complet (coalescé, plus bas) —
-            # ici on n'a fait QUE les attentes get_slice (protocole au grain SLICE_LINES inchangé).
-            if GPU_SLICE and grp > 1:
-                continue
-            # Les rangées source de la bande (_by/_bu/_bv, HÔTE, _gather_band) sont soit posées
-            # directement dans le canvas (CPU, copie = l'assignation, octet-identique à avant),
-            # soit mises en attente pour l'upload H2D GROUPÉ (GPU SLICE k=1, _gpu_place_band).
-            _cx0 = vx // _CW
-            if GPU_SLICE:
-                _by, _bu, _bv, ca0, cb0 = _gather_band(tv, in_h, vh, vy, a, b)
-                _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, vx, vw, _cx0, 1, 1))
-            # `not _BOX` : _mvk_band est un gather nearest fusionné — même raison que
-            # _mvk_place_plane, il ne peut pas servir sous filtre box.
-            elif not (_MVK and not _BOX and _mvk_band(tv, in_h, vh, vy, a, b, vx, vw, _cx0)):
-                _by, _bu, _bv, ca0, cb0 = _gather_band(tv, in_h, vh, vy, a, b)
-                cy[a:b, vx:vx + vw] = _by
-                if _bu is not None:
-                    cu[ca0:cb0, _cx0:_cx0 + vw//_CW] = _bu
-                    cv[ca0:cb0, _cx0:_cx0 + vw//_CW] = _bv
-        # MICRO-BATCH : tant que le LOT n'est pas complet, on continue d'ACCUMULER (les attentes
-        # get_slice ci-dessus restent au grain SLICE_LINES — le protocole amont ne change pas) ;
-        # H2D/kernels/blends/D2H/habillage sont faits au LOT complet (dernier lot partiel inclus).
-        if GPU_SLICE and (k + 1) % grp != 0 and k + 1 < nb:
-            continue
-        B0 = (k - k % grp) * SLICE_LINES     # 1ʳᵉ ligne du lot courant ([B0, b1) = grp bandes max)
-        if GPU_SLICE and grp > 1:
-            # COALESCENCE au lot : rangées source de TOUT [B0, b1) par tuile → 1 gather hôte + 1
-            # slice-assign VRAM par tuile/plan/LOT (pas par bande : 180 lancements de placement
-            # par trame au grain 36 l — mesuré ~7 ms de coût de lancement seul, banc micro-batch).
-            # Fast-path ratio entier : rangées décimées PLEINE LARGEUR (copies hôte contiguës par
-            # rangée) + décimation COLONNE en VRAM (csx/csc) — le gather colonne-stridé hôte
-            # coûtait ~5,6 ms/trame. Octet-identique (mêmes indices nearest, appliqués en VRAM).
-            # NB repli : une tuile rebasculée sur son grain complet PENDANT le lot voit tout
-            # [B0, b1) resservi depuis ce grain (frontière de tearing au lot, pas à la bande).
-            for _t2 in st:
-                _vy2, _vh2, _vx2, _vw2 = _t2[8], _t2[9], _t2[10], _t2[11]
-                a = max(_vy2, B0); b = min(_vy2 + _vh2, b1)
-                if a >= b:
-                    continue
-                _tv2 = _t2[15]
-                if _tv2[0] == "v" and _BOX:
-                    # box : le fast-path « rangées pleine largeur + décimation COLONNE en VRAM »
-                    # ne s'applique pas à une moyenne (csx/csc = 1). On réduit sur l'hôte via le
-                    # MÊME chemin que la bande simple et on uploade la tuile déjà réduite — moins
-                    # d'octets à transférer, en compensation partielle du coût de la moyenne.
-                    _by, _bu, _bv, ca0, cb0 = _gather_band(_tv2, _t2[6], _vh2, _vy2, a, b)
-                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW, 1, 1))
-                elif _tv2[0] == "v":
-                    _sty = _t2[6] // _vh2; _stx = _t2[7] // _vw2
-                    r0 = a - _vy2; r1 = r0 + (b - a)
-                    _by = _t2[3][::_sty][r0:r1]            # rangées décimées, colonnes PLEINES
-                    ca0, cb0 = a // _CH, b // _CH
-                    _bu = _bv = None
-                    if cb0 > ca0:
-                        rc0 = r0 // _CH
-                        _bu = _t2[4][::_sty][rc0:rc0 + (cb0 - ca0)]
-                        _bv = _t2[5][::_sty][rc0:rc0 + (cb0 - ca0)]
-                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW,
-                                    _stx, _stx))
-                else:
-                    _by, _bu, _bv, ca0, cb0 = _gather_band(_tv2, _t2[6], _vh2, _vy2, a, b)
-                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW, 1, 1))
-        # GPU SLICE, ancre (a)+(b) : les bandes d'ENTRÉE du lot sont complètes (attentes faites)
-        # → 1 H2D groupé épinglé DU LOT + placement VRAM, puis blends du lot en VRAM (ci-dessous).
-        if GPU_SLICE and _bstage:
-            _gpu_place_band(cy, cu, cv, _bstage)
-            _bstage = []
+    # ★ ARRIVAL ORDER (2026-12-04). Measured on dl380-1 (multiview 0.116.49): shard 1523 is a
+    # 960x1080 column with two 1080p 2110 sources STACKED. Bands were composed strictly top to
+    # bottom, so bands 0-14 waited for source A (which arrives over the whole 20 ms slot) and only
+    # then were bands 15-29 composed from source B, complete long before: ~7 ms of work landed
+    # after the slot, the cycle ended near tick+27 ms against a 30 ms limit and ~0.3 slot per
+    # second was lost. Total work (~14.6 ms) fitted the period: the ORDER was the problem.
+    # The CPU path now places every (band, tile) piece whose source rows are already valid while
+    # it waits for the band that gates the commit, dresses (chrome/VU/clocks) a band as soon as
+    # all its pieces are placed, and still COMMITS in strict prefix order (k slices valid <=>
+    # rows [0, k*SLICE_LINES) written on Y, U and V) — downstream sees exactly the old contract.
+    # The pieces, waits, budgets, fallback and dressing are the SAME helpers as the in-order loop
+    # (kept for the GPU paths), so a given set of inputs gives the same bytes in both orders.
+    def _need_k(t, a, b):
+        """Source slices of tile `t` that output rows [a, b) need (convention: k slices = rows
+        [0, k*islh) valid on the three planes, chroma included)."""
+        in_h, vy, vh, total, islh, tv = t[6], t[8], t[9], t[12], t[14], t[15]
+        # last SOURCE row (Y plane) the rows need (nearest = same mapping as resize_plane)
+        need_row = ((b - 1 - vy) * in_h) // vh
+        if _BOX and tv[0] == "v":
+            # ★ En box, la bande n'a pas besoin de la SEULE ligne échantillonnée mais de TOUT
+            # le bloc : fy−1 lignes source de plus. Sans ce décalage, la dernière ligne de
+            # chaque bande serait moyennée avec des lignes que le producteur n'a pas encore
+            # écrites — bandes souillées, et d'autant plus visibles que la grille est fine.
+            need_row = (b - vy) * tv[9] - 1
+        # ★ CHROMA rows too (2026-12-04). The rule above only looked at Y. With an odd tile
+        # edge (vy) and a non-integer ratio, the chroma rows of a band map one source row
+        # further than its Y rows (guard: 45-line tile over a 100-line source, 4:2:0): the band
+        # read one chroma row the producer had not written yet. In strict top-to-bottom order
+        # the next slice had usually arrived by then; composing by arrival reads EARLIER and hit
+        # it. Aligned layouts (even edges, integer ratio) never need more than the Y rule.
+        ca0, cb0 = a // _CH, b // _CH
+        if cb0 > ca0:
+            rc_last = (a - vy) // _CH + (cb0 - ca0) - 1   # last tile chroma row of the band
+            if tv[0] != "v":
+                cr = (rc_last * (in_h // _CH)) // max(1, vh // _CH)
+            elif _BOX:
+                cr = (rc_last + 1) * tv[11] - 1
+            else:
+                cr = rc_last * tv[9]
+            need_row = max(need_row, (cr + 1) * _CH - 1)
+        return min(total, need_row // islh + 1)
+    def _wait_tile(t, need_k):
+        """BLOCKING wait for `need_k` slices of tile `t`, bounded by its own budget (t[16]) and
+        the frame's hard deadline; on timeout, FALLBACK to its last complete grain. Always
+        returns with t[13] >= need_k (fallback: t[13] = total)."""
+        nonlocal wait_ns
+        ti, rd, fi, in_h, in_w, vh, vw = t[0], t[1], t[2], t[6], t[7], t[9], t[11]
+        # Budget PAR TUILE (t[16], durcissement) : une tuile en retard n'entame QUE son
+        # propre budget — les autres gardent le leur (plus de couplage par le budget
+        # global, qui reste la borne dure de la trame).
+        _left = min(_deadl - time.monotonic(), t[16] / 1e9)
+        _w0 = time.monotonic()
+        g = rd.get_slice(fi, need_k, timeout_ns=max(1, int(_left * 1e9))) if _left > 0 else None
+        _dw = int((time.monotonic() - _w0) * 1e9)
+        wait_ns += _dw; t[16] -= _dw
+        if g is not None:
+            t[13] = max(need_k, int(g[1].validSlices or need_k))
+            return
+        # budget épuisé / producteur en retard → REPLI sur le dernier grain COMPLET
+        # (les bandes déjà posées de cette tuile restent celles du grain fi → très
+        # léger tearing d'UNE image sur la tuile en retard, jamais de blocage) +
+        # comptage backoff : 2 timeouts consécutifs sur le MÊME grain → dormante.
+        _bk = _sl_backoff.get(ti)
+        _sl_backoff[ti] = [fi, (_bk[1] + 1 if _bk and _bk[0] == fi else 1)]
+        g = rd.get(fi - 1, timeout_ns=2_000_000)
+        if g is not None:
+            _v = g[2]
+            _yb = in_w * in_h * _BPS
+            _ub = (in_w // _CW) * (in_h // _CH) * _BPS
+            t[3] = sy = _v[:_yb].view(_NP_DT).reshape(in_h, in_w)
+            t[4] = su = _v[_yb:_yb + _ub].view(_NP_DT).reshape(in_h//_CH, in_w//_CW)
+            t[5] = sv = _v[_yb + _ub:_yb + 2*_ub].view(_NP_DT).reshape(in_h//_CH, in_w//_CW)
+            t[15] = _tile_views(sy, su, sv, in_h, in_w, vh, vw)
+        _sl_dbg[3] += 1
+        _sl_totals[0] += 1
+        t[13] = t[12]          # plus aucune attente pour les bandes suivantes
+    def _place(t, a, b, stage):
+        """Place output rows [a, b) (inside ONE band) of tile `t`."""
+        in_h, vy, vh, vx, vw, tv = t[6], t[8], t[9], t[10], t[11], t[15]
+        # Les rangées source de la bande (_by/_bu/_bv, HÔTE, _gather_band) sont soit posées
+        # directement dans le canvas (CPU, copie = l'assignation, octet-identique à avant),
+        # soit mises en attente pour l'upload H2D GROUPÉ (GPU SLICE k=1, _gpu_place_band).
+        _cx0 = vx // _CW
+        if GPU_SLICE:
+            _by, _bu, _bv, ca0, cb0 = _gather_band(tv, in_h, vh, vy, a, b)
+            stage.append((_by, _bu, _bv, a, b, ca0, cb0, vx, vw, _cx0, 1, 1))
+        # `not _BOX` : _mvk_band est un gather nearest fusionné — même raison que
+        # _mvk_place_plane, il ne peut pas servir sous filtre box.
+        elif not (_MVK and not _BOX and _mvk_band(tv, in_h, vh, vy, a, b, vx, vw, _cx0)):
+            _by, _bu, _bv, ca0, cb0 = _gather_band(tv, in_h, vh, vy, a, b)
+            cy[a:b, vx:vx + vw] = _by
+            if _bu is not None:
+                cu[ca0:cb0, _cx0:_cx0 + vw//_CW] = _bu
+                cv[ca0:cb0, _cx0:_cx0 + vw//_CW] = _bv
+    def _dress(B0, b1):
+        """Dressing of output rows [B0, b1): chrome, tally, VU meters, clocks. Only once every
+        tile piece of these rows is placed (it blends OVER the video)."""
+        nonlocal _sl_px, _sl_conv_ns, _sl_blend_ns
+
         # habillage intersectant le lot : 1) chrome statique pré-calculé (bbox)
         _ts_hab = time.time_ns()
         if chrome_pre is not None:
@@ -8596,6 +8585,182 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
         if _lot_bande:
             _blend_lot(_lot_bande, cy, cu, cv)
         _sl_blend_ns += time.time_ns() - _ts_tal
+    def _copy_band(b0, b1):
+        """CPU: canvas rows [b0, b1) -> output grain (not yet committed)."""
+        ov_y[b0:b1] = cy[b0:b1]
+        if b1 // _CH > b0 // _CH:
+            ov_u[b0//_CH:b1//_CH] = cu[b0//_CH:b1//_CH]
+            ov_v[b0//_CH:b1//_CH] = cv[b0//_CH:b1//_CH]
+    def _by_arrival():
+        """CPU band loop in ARRIVAL order (cf. ★ ARRIVAL ORDER above). Pieces = (band, tile);
+        a tile's pieces are placed in band order (its fallback boundary stays a band boundary).
+        One unit of work per turn, lowest band first: place a piece whose rows are valid, or
+        dress a band whose pieces are all placed; commit every dressed band in prefix order;
+        block (bounded, same budgets) only when nothing else is ready."""
+        n_t = len(st)
+        def _hit(p, q):
+            # luma or chroma rectangles intersect (chroma: a tile with an odd edge shares a row)
+            return ((p[0] < q[1] and q[0] < p[1] and p[2] < q[3] and q[2] < p[3]) or
+                    (p[4] < q[5] and q[4] < p[5] and p[6] < q[7] and q[6] < p[7]))
+        pcs = [[] for _ in range(n_t)]   # per tile: (band, a, b, need_k, deps), band order
+        left = [0] * nb                  # per band: pieces still to place
+        for k in range(nb):
+            b0 = k * SLICE_LINES; b1 = b0 + SLICE_LINES
+            row = []
+            for i in range(n_t):
+                t = st[i]
+                a = max(t[8], b0); b = min(t[8] + t[9], b1)
+                if a >= b:
+                    continue
+                r = (a, b, t[10], t[10] + t[11], a // _CH, b // _CH,
+                     t[10] // _CW, t[10] // _CW + t[11] // _CW)
+                # deps: EARLIER tiles of this band that write the same pixels — z-order (the
+                # later tile stays on top) is preserved by placing them first. Usually empty.
+                deps = [j for (j, q) in row if _hit(r, q)]
+                pcs[i].append((k, a, b, _need_k(t, a, b), deps))
+                row.append((i, r))
+                left[k] += 1
+        nxt = [0] * n_t                  # per tile: index of its next piece to place
+        dressed = [False] * nb
+        todo = [k for k in range(nb) if left[k] == 0]   # bands ready to dress
+        for i in range(n_t):
+            if pcs[i]:
+                _sl_dbg[1] = st[i][13]
+                break
+        kc = 0                           # lowest band not committed yet
+        while True:
+            while kc < nb and dressed[kc]:
+                out_writer.commit(gi_o, valid_slices=None if kc == nb - 1 else kc + 1)
+                _cpt_commit(kc == nb - 1)
+                kc += 1
+            if kc >= nb:
+                return
+            kd = min(todo) if todo else nb
+            bi = -1; bk = kd
+            # 1st pass: cached validity, polling only the tiles that gate band kc; 2nd pass (only
+            # when the 1st finds nothing): poll every waiting tile once (non-blocking).
+            for refresh in (False, True):
+                for i in range(n_t):
+                    j = nxt[i]
+                    if j >= len(pcs[i]):
+                        continue
+                    p = pcs[i][j]
+                    if p[0] >= bk:
+                        continue
+                    if p[4] and not all(nxt[d] >= len(pcs[d]) or pcs[d][nxt[d]][0] > p[0]
+                                        for d in p[4]):
+                        continue
+                    t = st[i]
+                    if p[3] > t[13]:
+                        if not refresh and p[0] != kc:
+                            continue
+                        g = t[1].get_slice_nonblocking(t[2], p[3])
+                        if g is None:
+                            continue
+                        _sl_dbg[2] += 1
+                        t[13] = max(p[3], int(g[1].validSlices or p[3]))
+                    bi, bk = i, p[0]
+                    if bk == kc:
+                        break            # nothing can be lower than the gating band
+                if bi >= 0 or todo:
+                    break
+            if bi >= 0:
+                k, a, b = pcs[bi][nxt[bi]][:3]
+                _place(st[bi], a, b, None)
+                nxt[bi] += 1
+                if k > kc:
+                    _sl_dbg[5] += 1      # placed AHEAD of the band that gates the commit
+                left[k] -= 1
+                if left[k] == 0:
+                    todo.append(k)
+            elif todo:
+                todo.remove(kd)
+                b0 = kd * SLICE_LINES
+                _dress(b0, b0 + SLICE_LINES)
+                _copy_band(b0, b0 + SLICE_LINES)
+                dressed[kd] = True
+            else:
+                # nothing ready: block on the first tile gating band kc (tile order, as before)
+                for i in range(n_t):
+                    j = nxt[i]
+                    if j < len(pcs[i]) and pcs[i][j][0] == kc:
+                        _sl_dbg[2] += 1
+                        _wait_tile(st[i], pcs[i][j][3])
+                        break
+                else:
+                    raise RuntimeError("multiview: band %d has no piece left and is not dressed" % kc)
+    _arrival = SLICE_BY_ARRIVAL and not GPU_SLICE
+    if _arrival:
+        _by_arrival()
+    # IN-ORDER loop: GPU paths (k=1 and micro-batch — their H2D/kernels/D2H are tied to the band
+    # or batch order), or SLICE_BY_ARRIVAL off. Skipped (range(0)) when the arrival loop ran.
+    _bstage = []   # GPU SLICE : bandes source du LOT en cours → 1 H2D groupé au lot complet
+    for k in range(0 if _arrival else nb):
+        b0 = k * SLICE_LINES; b1 = b0 + SLICE_LINES
+        for t in st:
+            a = max(t[8], b0); b = min(t[8] + t[9], b1)
+            if a >= b:
+                continue
+            need_k = _need_k(t, a, b)
+            if _sl_dbg[1] < 0:
+                _sl_dbg[1] = t[13]
+            if need_k > t[13]:
+                _sl_dbg[2] += 1
+                _wait_tile(t, need_k)
+            # placement : en micro-batch le gather est fait AU LOT complet (coalescé, plus bas) —
+            # ici on n'a fait QUE les attentes get_slice (protocole au grain SLICE_LINES inchangé).
+            if GPU_SLICE and grp > 1:
+                continue
+            _place(t, a, b, _bstage)
+        # MICRO-BATCH : tant que le LOT n'est pas complet, on continue d'ACCUMULER (les attentes
+        # get_slice ci-dessus restent au grain SLICE_LINES — le protocole amont ne change pas) ;
+        # H2D/kernels/blends/D2H/habillage sont faits au LOT complet (dernier lot partiel inclus).
+        if GPU_SLICE and (k + 1) % grp != 0 and k + 1 < nb:
+            continue
+        B0 = (k - k % grp) * SLICE_LINES     # 1ʳᵉ ligne du lot courant ([B0, b1) = grp bandes max)
+        if GPU_SLICE and grp > 1:
+            # COALESCENCE au lot : rangées source de TOUT [B0, b1) par tuile → 1 gather hôte + 1
+            # slice-assign VRAM par tuile/plan/LOT (pas par bande : 180 lancements de placement
+            # par trame au grain 36 l — mesuré ~7 ms de coût de lancement seul, banc micro-batch).
+            # Fast-path ratio entier : rangées décimées PLEINE LARGEUR (copies hôte contiguës par
+            # rangée) + décimation COLONNE en VRAM (csx/csc) — le gather colonne-stridé hôte
+            # coûtait ~5,6 ms/trame. Octet-identique (mêmes indices nearest, appliqués en VRAM).
+            # NB repli : une tuile rebasculée sur son grain complet PENDANT le lot voit tout
+            # [B0, b1) resservi depuis ce grain (frontière de tearing au lot, pas à la bande).
+            for _t2 in st:
+                _vy2, _vh2, _vx2, _vw2 = _t2[8], _t2[9], _t2[10], _t2[11]
+                a = max(_vy2, B0); b = min(_vy2 + _vh2, b1)
+                if a >= b:
+                    continue
+                _tv2 = _t2[15]
+                if _tv2[0] == "v" and _BOX:
+                    # box : le fast-path « rangées pleine largeur + décimation COLONNE en VRAM »
+                    # ne s'applique pas à une moyenne (csx/csc = 1). On réduit sur l'hôte via le
+                    # MÊME chemin que la bande simple et on uploade la tuile déjà réduite — moins
+                    # d'octets à transférer, en compensation partielle du coût de la moyenne.
+                    _by, _bu, _bv, ca0, cb0 = _gather_band(_tv2, _t2[6], _vh2, _vy2, a, b)
+                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW, 1, 1))
+                elif _tv2[0] == "v":
+                    _sty = _t2[6] // _vh2; _stx = _t2[7] // _vw2
+                    r0 = a - _vy2; r1 = r0 + (b - a)
+                    _by = _t2[3][::_sty][r0:r1]            # rangées décimées, colonnes PLEINES
+                    ca0, cb0 = a // _CH, b // _CH
+                    _bu = _bv = None
+                    if cb0 > ca0:
+                        rc0 = r0 // _CH
+                        _bu = _t2[4][::_sty][rc0:rc0 + (cb0 - ca0)]
+                        _bv = _t2[5][::_sty][rc0:rc0 + (cb0 - ca0)]
+                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW,
+                                    _stx, _stx))
+                else:
+                    _by, _bu, _bv, ca0, cb0 = _gather_band(_tv2, _t2[6], _vh2, _vy2, a, b)
+                    _bstage.append((_by, _bu, _bv, a, b, ca0, cb0, _vx2, _vw2, _vx2 // _CW, 1, 1))
+        # GPU SLICE, ancre (a)+(b) : les bandes d'ENTRÉE du lot sont complètes (attentes faites)
+        # → 1 H2D groupé épinglé DU LOT + placement VRAM, puis blends du lot en VRAM (ci-dessous).
+        if GPU_SLICE and _bstage:
+            _gpu_place_band(cy, cu, cv, _bstage)
+            _bstage = []
+        _dress(B0, b1)
         # publication du lot : copie canvas→grain + commit PROGRESSIF (réveille l'aval)
         if GPU_SLICE and grp > 1 and SLICE_D2H_DIRECT:
             # ★ DÉVERSEMENT DIRECT DANS LE GRAIN, porté du chemin pleine trame (2026-08-10).
@@ -8653,10 +8818,7 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
             out_writer.commit(gi_o, valid_slices=None if k == nb - 1 else k + 1)
             _cpt_commit(k == nb - 1)
         else:
-            ov_y[b0:b1] = cy[b0:b1]
-            if b1 // _CH > b0 // _CH:
-                ov_u[b0//_CH:b1//_CH] = cu[b0//_CH:b1//_CH]
-                ov_v[b0//_CH:b1//_CH] = cv[b0//_CH:b1//_CH]
+            _copy_band(b0, b1)
             out_writer.commit(gi_o, valid_slices=None if k == nb - 1 else k + 1)
             _cpt_commit(k == nb - 1)
     if GPU_SLICE and grp > 1:
@@ -9732,7 +9894,10 @@ while True:
             # Observabilité recette (docs/chantiers/TISSU_SLICE.md) : compteurs slice promus en métriques :8080.
             metrics["slice"] = {{"tiles": _sd[0], "valid0": _sd[1], "waits": _sd[2],
                                "fallbacks": _sd[3], "dormant": _sd[4],
-                               "backoff": len(_sl_backoff)}}
+                               "backoff": len(_sl_backoff),
+                               # pieces placed ahead of the band gating the commit (arrival order)
+                               "ahead": _sd[5] if len(_sd) > 5 else None,
+                               "fallbacks_total": _sl_totals[0], "dormant_total": _sl_totals[1]}}
         # ⚠ MÉTRIQUE, PAS UN ÉVÉNEMENT (règle 2 du bloc « Niveau de log ») : fps, trames
         # perdues et compteurs slice sont DÉJÀ publiés sur :8080 et échantillonnés par
         # l'orchestrateur. Cette ligne (2/s à 50 fps) ne faisait que dupliquer la mesure et
