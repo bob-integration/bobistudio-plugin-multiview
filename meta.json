@@ -1,7 +1,11 @@
 {
-  "version": "0.116.46",
+  "version": "0.116.47",
   "date": "2026-12-04",
   "changes": {
+    "Délai d'étage mesuré sur les murs à sortie entrelacée (0.116.47)": [
+      "Le compteur delai_etage_trames (:8080) est aussi calculé quand le mur sort en entrelacé ; il restait vide sur ces murs. L'unité est le champ, la référence le champ haut.",
+      "Nouveau relevé interlaced_read_trace (:8080) : pour chaque lecture d'une source entrelacée, le dernier champ arrivé, le champ retenu, son âge et le moment de la lecture dans la période."
+    ],
     "Nombre de fils des noyaux C réglable (0.116.46)": [
       "Nouveau réglage caché mvk_threads (0 à 16, 0 = automatique) : le nombre de fils OpenMP des noyaux C de composition, repris du mélangeur. L'automatique ne change pas : les cœurs physiques du conteneur, au plus 4. BOBI_MVK_THREADS l'emporte s'il est posé. Changer le réglage redémarre le script. Le métrique :8080 publie aussi le nombre demandé (mvk_threads_requested) et son origine (mvk_threads_source : env, config ou auto). Sur un mur découpé par le tissu, l'assembleur et les shards restent en automatique."
     ],

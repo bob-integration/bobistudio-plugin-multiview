@@ -127,6 +127,11 @@ _n_lancements = RollingMs()     # lancements de kernel de blend RÉELLEMENT émi
 _delai_trames = RollingMs()      # entrée la plus récente — ce que l'étage ajoute au mieux
 _delai_vieux = RollingMs()       # entrée la plus VIEILLE — le vrai délai de la trame produite
 _fi_in_trame = {{}}      # index de grain lu par entrée, pour la trame en cours
+# INTERLACED INPUT READ TRACE (0.116.47). Why does a shard reading 1080i sources show 3.5 frames of
+# stage delay (dl-360-1, 2026-12-04)? Per read: output grid index, newest field, field kept (top of
+# the woven pair), age of the newest field and phase in the grid period at read time. Cheap (one
+# small dict per interlaced tile per frame), last 64 kept, published as `interlaced_read_trace`.
+_ilace_trace = deque(maxlen=64)
 _fi_par_tuile_latest = {{}}  # SNAPSHOT publié de `_fi_in_trame` (exposé sur :8080, cf. fi_par_tuile).
                              # `_fi_in_trame` est VIDÉ au début de chaque cycle : le lecteur HTTP
                              # tomberait une fois sur deux sur un dict à moitié rempli. On publie
@@ -155,6 +160,20 @@ _t_ov_bg   = RollingMs()   # re-bake couche fond/fg statique (overlay_dirty) —
 _bake_ctr = {{"chrome": 0, "bg": 0, "tally": 0, "geom": 0, "info": 0, "hist": 0, "frames": 0,
               "t0": time.time()}}
 _bake_rate = {{}}          # dernier instantané par seconde (exposé sur :8080)
+
+def _push_stage_delay(gidx):
+    """Stage delay of the grain written at `gidx`: index written − index read (both bounds).
+    Units = the output grain: frames, or FIELDS on an interlaced output (written at frame×2 + p,
+    50/s like a field-native input, whose read index is its top field)."""
+    if not _fi_in_trame:
+        return
+    try:
+        _vals = [float(v) for v in _fi_in_trame.values()]
+        _delai_trames.push(float(gidx) - max(_vals))
+        _delai_vieux.push(float(gidx) - min(_vals))
+    except (TypeError, ValueError):
+        pass
+
 
 # ─── Config injectée (contrat plugin) ───────────────────────
 CONFIG         = {config}
@@ -1687,6 +1706,7 @@ def _refresh_lat_metrics():
     # annoncé au contenu réellement affiché (timecode incrusté) : index vieux ⇒ le défaut est dans
     # la SÉLECTION du grain ; index frais + image vieille ⇒ il est entre la lecture et le DESSIN.
     metrics["fi_par_tuile"] = dict(_fi_par_tuile_latest)
+    metrics["interlaced_read_trace"] = list(_ilace_trace)[-16:]
     # ÉTAT PAR TUILE (2026-10-29) : signal / nosignal / freeze, âge de la dernière image neuve et
     # source câblée. Une tuile noire devient LISIBLE de l'extérieur, et l'orchestrateur alerte
     # dessus (_noter_tuiles_sans_image) au lieu de laisser un mur à moitié noir sans rien dire.
@@ -8162,13 +8182,7 @@ def _compose_bands(cy, cu, cv, batch, chrome_pre, meter_tiles, pf_tiles, fi_out=
     # (les index de grain MXL sont normativement dérivés du temps, la soustraction EST le nombre
     # d'images ajoutées). Deux bornes : l'entrée la plus récente (plancher) et la plus vieille
     # (délai réellement subi par la trame produite).
-    if _fi_in_trame:
-        try:
-            _vals_sl = [float(_v) for _v in _fi_in_trame.values()]
-            _delai_trames.push(float(_gidx) - max(_vals_sl))
-            _delai_vieux.push(float(_gidx) - min(_vals_sl))
-        except (TypeError, ValueError):
-            pass
+    _push_stage_delay(_gidx)
     ysz = OUT_WIDTH * OUT_HEIGHT * _BPS
     csz = (OUT_WIDTH // _CW) * (OUT_HEIGHT // _CH) * _BPS
     ov_y = vw_o[:ysz].view(_NP_DT).reshape(OUT_HEIGHT, OUT_WIDTH)
@@ -9086,6 +9100,7 @@ while True:
                 if SHOW_NO_SIGNAL:
                     _statuses.append((i, "nosignal", "", None))
                 continue
+            _n_newest = None
             if SLICE_ON and not src.get("interlaced"):
                 # MODE TRANCHE : viser le grain de TÊTE (peut être EN COURS d'écriture — un RX
                 # 2110 slice committe progressivement). On n'attend ICI que la 1ʳᵉ tranche ; les
@@ -9156,6 +9171,7 @@ while True:
                     got = rd.get_latest()
             else:
                 got = rd.get_latest()
+                _n_newest = got[0] if got is not None else None
             # ENTRELACÉ. Deux traitements possibles, cf. INTERLACE_MODE.
             # • WEAVE (défaut) : on retisse les DEUX champs de la dernière trame COMPLÈTE →
             #   résolution verticale PLEINE. Appariement : une trame = (index PAIR 2k = champ
@@ -9203,6 +9219,12 @@ while True:
             _reouvrir_apres.pop(i, None)  # … et le palier : une entrée qui relit est repartie
             fi = got[0]; src_view = got[2]
             _fi_in_trame[i] = fi
+            if src.get("interlaced"):
+                _now_tai = bobimxl.now_tai()
+                _ilace_trace.append(dict(
+                    tile=i, out=_fi_out, newest=_n_newest, kept=fi, age_ms=round(_age_ms, 2),
+                    phase_ms=round((_now_tai % int(FRAME_INTERVAL * 1e9 / _GRAINS_PER_FRAME)) / 1e6, 2),
+                    since_cycle_ms=round((time.time_ns() - ts_cycle_start) / 1e6, 2)))
             # TRANSIT (arrivée) = âge de la trame d'entrée (now_tai − dernière écriture producteur),
             # déjà mesuré plus haut pour le garde-fou de péremption (une seule lecture par trame).
             ts_in_per_input[src.get("path", cfg["path"])] = _age_ms if _lw else None
@@ -9502,6 +9524,9 @@ while True:
                 # Index PAIR = lignes PAIRES = champ HAUT ; l'ordre de champ (tff/bff) est DÉCLARÉ
                 # dans le flowDef et n'inverse pas cette correspondance (il dit lequel part d'abord).
                 _fbase = out_writer.next_index()
+                # Stage delay, here too (absent until 0.116.47: interlaced walls published None).
+                # Reference = the TOP field, the first written and the earliest timestamp.
+                _push_stage_delay(_fbase * 2)
                 for _p in (0, 1):
                     _gidx, _gi_o, _vw_o = out_writer.open_grain(index=_fbase * 2 + _p)
                     _out_field_into_grain((canvas_y, canvas_u, canvas_v), _p, _vw_o)
@@ -9515,13 +9540,7 @@ while True:
                 _gidx, _gi_o, _vw_o = out_writer.open_grain()
                 # Délai de l'étage : index écrit − index d'entrée. Deux bornes (cf. en-tête) —
                 # la plus récente (plancher) et la plus vieille (délai réellement subi).
-                if _fi_in_trame:
-                    try:
-                        _vals = [float(v) for v in _fi_in_trame.values()]
-                        _delai_trames.push(float(_gidx) - max(_vals))
-                        _delai_vieux.push(float(_gidx) - min(_vals))
-                    except (TypeError, ValueError):
-                        pass
+                _push_stage_delay(_gidx)
                 _out_dans_grain((canvas_y, canvas_u, canvas_v), _vw_o)
                 out_writer.commit(_gi_o)
                 _cpt_commit(True)   # pleine trame : le grain est complet
