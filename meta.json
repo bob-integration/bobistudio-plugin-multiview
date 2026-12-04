@@ -1,7 +1,10 @@
 {
-  "version": "0.116.43",
-  "date": "2026-12-02",
+  "version": "0.116.44",
+  "date": "2026-12-04",
   "changes": {
+    "Panneau de fenêtre appliqué à toute la sélection (0.116.44)": [
+      "Avec plusieurs fenêtres sélectionnées (Maj + clic), un réglage d'habillage du panneau (modèle de PiP, nom affiché, tally, couleurs, VU, ANC) s'applique à toutes, pas seulement à la fenêtre de référence. Seul le réglage touché est recopié. La source vidéo et audio, l'index TSL et la géométrie restent propres à chaque fenêtre. Un seul Ctrl+Z défait le geste."
+    ],
     "%src_audio% affiche le flux réellement lu (0.116.43)": [
       "La variable %src_audio% affiche le flux audio que la fenêtre lit vraiment, y compris quand il est déduit de la vidéo (elle affichait « — » dans ce cas). Les vu-mètres lisaient déjà ce flux."
     ],

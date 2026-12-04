@@ -655,7 +655,7 @@ function _tallyCtl(id, onChange) {
         el._ctl = window.MXLControls.chooseList(el, {
             options: _tallyLevelOptions(), valeurs: [],
             vide: '— aucun —', ajouter: '+ Ajouter un niveau…', tout: 'tous choisis',
-            onChange: () => onChange(),
+            onChange: () => onChange(el),
         });
     }
     return el._ctl;
@@ -1789,32 +1789,85 @@ async function reloadPipTemplate() {
     mwFlash(T('plugin.multiview.flash_pip_template_reloaded'));
 }
 
-function onEntryChange() {
+// Affecte un modèle de PiP à UNE tuile. Rend true s'il a changé.
+function _entrySetTemplate(f, ref) {
+    if (ref === (f.template_ref || '')) return false;
+    // '' = hériter du mur (défaut, sinon « Classique » généré) ; sinon id bibliothèque.
+    f.template_ref = ref;
+    f.template = ref ? (mwResolveTemplate(ref) || f.template) : null;
+    // Modèle à format LIBRE : la tuile prend le ratio natif de l'habillage (hauteur
+    // recalculée depuis la largeur, paire, clampée) — sinon la vidéo 16:9 interne
+    // serait déformée/letterboxée. Uniquement à l'AFFECTATION explicite, et tuile par tuile :
+    // chacune garde sa largeur et sa position.
+    const _ta = mwTemplateAspect(f);
+    if (_ta && f.w > 0) {
+        const out_h = editorParams.out_height;
+        let nh = Math.max(2, Math.round(f.w / _ta) & ~1);
+        if (f.y + nh > out_h) {
+            nh = Math.max(2, (out_h - f.y) & ~1);
+            f.w = Math.max(2, Math.round(nh * _ta) & ~1);   // déborde → réduit à ratio constant
+        }
+        f.h = nh;
+        f.ratio = _ta;   // le resize à la poignée conserve ce ratio
+    }
+    return true;
+}
+
+// ★ L'HABILLAGE S'APPLIQUE À TOUTE LA SÉLECTION. Le panneau lit et écrit la fenêtre de
+// RÉFÉRENCE ; avant, il s'arrêtait là : avec plusieurs tuiles sélectionnées (Maj + clic),
+// changer le tally, les couleurs, le bandeau, les VU, l'ANC ou le modèle ne modifiait que la
+// dernière cliquée, et les autres gardaient leur ancien réglage sans rien signaler (demande du
+// testeur 04/12). Seul le champ TOUCHÉ part vers les autres : changer les couleurs ne recopie
+// pas les niveaux de tally de la référence, ni l'inverse.
+// Restent propres à la référence, volontairement : la SOURCE vidéo et audio (chaque tuile a la
+// sienne), l'ADRESSE TSL (`tsl_index`, unique par tuile : la recopier ferait répondre plusieurs
+// tuiles au même message) et la géométrie (outils Aligner / Égaliser).
+const ENTRY_SPREAD = {
+    ed_label_source:       ['label_source'],
+    ed_show_label:         ['show_label'],
+    ed_label_proportional: ['label_proportional'],
+    ed_label_col:          ['label_col'],
+    ed_tally_level:        ['tally_level'],
+    ed_tally_colors:       ['tally_red', 'tally_green'],
+    ed_meter_channels:     ['meter_channels'],
+    ed_meter_position:     ['meter_position'],
+    ed_meter_inside:       ['meter_inside'],
+    ed_meter_opacity:      ['meter_opacity'],
+    ed_meter_scale:        ['meter_scale'],
+    ...Object.fromEntries(ANC_FLAGS.map(k => ['ed_' + k, [k]])),
+    ed_anc_position:       ['anc_position'],
+    ed_anc_opacity:        ['anc_opacity'],
+};
+
+// Recopie le champ touché (`src` = le contrôle) de la référence vers les autres fenêtres
+// sélectionnées ; rend leurs index (à envoyer au mur).
+function _entrySpread(primary, src) {
+    const id = src && src.id;
+    if (!id || selectedIdxs.length < 2) return [];
+    const fc = editorParams.flux_config;
+    const ref = fc[primary];
+    const others = selectedIdxs.filter(i => i !== primary && fc[i]);
+    if (id === 'ed_pip_template') {
+        return others.filter(i => _entrySetTemplate(fc[i], ref.template_ref || ''));
+    }
+    const fields = ENTRY_SPREAD[id];
+    if (!fields) return [];
+    others.forEach(i => {
+        const f = fc[i];
+        // Une copie par tuile : une liste partagée ferait bouger les autres au prochain geste.
+        fields.forEach(k => { f[k] = Array.isArray(ref[k]) ? ref[k].slice() : ref[k]; });
+        f.show_tally = !!(_tallyListe(f.tally_level).length && (f.tally_red || f.tally_green));  // gate de rendu
+    });
+    return others;
+}
+
+function onEntryChange(src) {
     const primary = primaryIdx();
     if (primary < 0) return;
     const f = editorParams.flux_config[primary];
     const tplSel = document.getElementById('ed_pip_template');
     if (tplSel) {
-        const ref = tplSel.value || '';
-        if (ref !== (f.template_ref || '')) {
-            // '' = hériter du mur (défaut, sinon « Classique » généré) ; sinon id bibliothèque.
-            f.template_ref = ref;
-            f.template = ref ? (mwResolveTemplate(ref) || f.template) : null;
-            // Modèle à format LIBRE : la tuile prend le ratio natif de l'habillage (hauteur
-            // recalculée depuis la largeur, paire, clampée) — sinon la vidéo 16:9 interne
-            // serait déformée/letterboxée. Uniquement à l'AFFECTATION explicite : on ne touche
-            // jamais la géométrie des autres tuiles.
-            const _ta = mwTemplateAspect(f);
-            if (_ta && f.w > 0) {
-                const out_h = editorParams.out_height;
-                let nh = Math.max(2, Math.round(f.w / _ta) & ~1);
-                if (f.y + nh > out_h) {
-                    nh = Math.max(2, (out_h - f.y) & ~1);
-                    f.w = Math.max(2, Math.round(nh * _ta) & ~1);   // déborde → réduit à ratio constant
-                }
-                f.h = nh;
-                f.ratio = _ta;   // le resize à la poignée conserve ce ratio
-            }
+        if (_entrySetTemplate(f, tplSel.value || '')) {
             refreshEntryPanel();   // re-masque/affiche les réglages du repli Classique
         }
     }
@@ -1862,12 +1915,16 @@ function onEntryChange() {
     ANC_FLAGS.forEach(k => { f[k] = document.getElementById('ed_' + k).checked; });
     f.anc_position   = document.getElementById('ed_anc_position').value || 'bottom';
     f.anc_opacity    = Math.max(0, Math.min(100, numOu(document.getElementById('ed_anc_opacity').value, 60)));
+    const _others = _entrySpread(primary, src);
     dessiner();
     // Changement de source → déploiement (le seul chemin qui l'applique ET la persiste, cf.
     // ci-dessus). Tout le reste tient dans le hot-apply de fenêtre, sans coupure ni redeploy.
     if (_portChange) { hotApplyWindow(primary); mwWirePort(primary, _port.ref); }
     else if (_srcChange) hotApplyFull();
     else hotApplyWindow(primary);
+    // Toutes les tuiles sont modifiées AVANT le premier envoi : l'instantané d'annulation pris
+    // par chaque hotApplyWindow est donc le même, et un seul Ctrl+Z défait le geste entier.
+    _others.forEach(i => hotApplyWindow(i));
 }
 
 function onEntryGeomChange() {
