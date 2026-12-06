@@ -4,7 +4,7 @@ Compose N sources vidéo en une mosaïque et produit un shm de sortie câblable 
 
 ## Configurer le layout
 
-Depuis **Traitements → Multiview** : ouvrir l'éditeur de layout pour positionner les fenêtres, choisir les sources, régler la résolution de sortie.
+Depuis **Composition → Multiview** : ouvrir l'éditeur de layout pour positionner les fenêtres, choisir les sources, régler la résolution de sortie.
 
 Les modifications sont **live** (pas de redéploiement). Le layout est persisté automatiquement.
 

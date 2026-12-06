@@ -1,7 +1,10 @@
 {
-  "version": "0.116.50",
-  "date": "2026-12-04",
+  "version": "0.116.51",
+  "date": "2026-12-06",
   "changes": {
+    "Aide : le composer est dans Composition (0.116.51)": [
+      "L'aide du plugin envoyait vers Traitements → Multiview pour configurer le layout ; le composer est dans Composition → Multiview."
+    ],
     "Mode tranche : les bandes se composent dans l'ordre d'arrivée des sources (0.116.50)": [
       "En mode tranche (CPU), le mur compose un morceau de bande dès que les lignes de sa source sont arrivées, au lieu d'attendre que toutes les bandes du dessus soient faites ; il publie toujours l'image de haut en bas. Deux tuiles empilées dont la source du bas est déjà là ne s'attendent plus : le travail de la tuile du bas se fait pendant que celle du haut arrive. Résultat identique octet pour octet. Les chemins GPU gardent l'ordre de haut en bas. Nouveau compteur slice.ahead (morceaux posés en avance).",
       "Les lignes de chroma nécessaires à une bande sont aussi comptées : sur une tuile au bord impair en 4:2:0 avec un rapport non entier, la chroma d'une bande lisait une ligne source au-delà de sa luma.",
